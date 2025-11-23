@@ -524,12 +524,38 @@ function Dashboard() {
             </button>
             <button
               className="btn btn-success"
-              onClick={async () => {
+              onClick={async (e) => {
+                const button = e.target
+                const originalText = button.textContent
                 try {
-                  await axios.post(`${API_BASE}/refresh-tor-data`)
-                  alert('Tor data refreshed!')
+                  button.disabled = true
+                  button.textContent = 'Refreshing...'
+                  
+                  const response = await axios.post(`${API_BASE}/refresh-tor-data`, {}, {
+                    timeout: 200000 // 3.3 minutes timeout (to match backend 180s + buffer)
+                  })
+                  
+                  button.textContent = originalText
+                  button.disabled = false
+                  
+                  const data = response.data
+                  const relayCount = data.relays_loaded || 0
+                  const guards = data.guards || 0
+                  const exits = data.exits || 0
+                  const middle = data.middle || 0
+                  
+                  alert(`Tor data refreshed successfully!\n\n` +
+                    `Total Relays: ${relayCount}\n` +
+                    `  • Guards: ${guards}\n` +
+                    `  • Exits: ${exits}\n` +
+                    `  • Middle: ${middle}\n\n` +
+                    `You can now view the network map.`)
+                  fetchStats()
                 } catch (error) {
-                  alert('Error refreshing data: ' + error.message)
+                  button.disabled = false
+                  button.textContent = originalText
+                  const errorMsg = error.response?.data?.detail || error.message || 'Unknown error'
+                  alert(`Error refreshing Tor data:\n\n${errorMsg}\n\nPlease check:\n- Internet connection\n- Onionoo API accessibility\n- Server logs for details`)
                 }
               }}
             >

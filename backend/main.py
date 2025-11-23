@@ -40,14 +40,15 @@ async def lifespan(app: FastAPI):
             )
             db.add(admin)
             await db.commit()
-            pass
     
-    # Start background workers
-    asyncio.create_task(start_tor_refresh_worker())
+    # Start background workers for periodic refreshes (optional - uncomment if needed)
+    # asyncio.create_task(start_tor_refresh_worker())
     
-    # Initial Tor data collection
+    # Initial Tor data collection on startup (force refresh for fresh data)
+    print("Starting initial Tor data collection on startup...")
     collector = TorCollector()
-    await collector.collect_all()
+    await collector.collect_all(force=True)
+    print("Initial Tor data collection complete.")
     
     yield
     
@@ -84,7 +85,6 @@ uploads_path = os.path.abspath(settings.UPLOAD_DIR)
 # Ensure uploads directory exists
 os.makedirs(uploads_path, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=uploads_path), name="uploads")
-pass
 
 
 @app.get("/")

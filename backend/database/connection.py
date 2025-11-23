@@ -12,7 +12,16 @@ import asyncio
 engine = create_async_engine(
     settings.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://"),
     echo=settings.DEBUG,
-    future=True
+    future=True,
+    pool_pre_ping=True,  # Verify connections before using
+    pool_size=10,
+    max_overflow=20,
+    connect_args={
+        "command_timeout": 300,  # 5 minutes for long operations
+        "server_settings": {
+            "statement_timeout": "300000"  # 5 minutes in milliseconds
+        }
+    }
 )
 
 AsyncSessionLocal = async_sessionmaker(

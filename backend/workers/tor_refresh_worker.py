@@ -7,18 +7,30 @@ from services.tor_collector import TorCollector
 
 
 async def start_tor_refresh_worker():
-    """Start background worker to refresh Tor data periodically"""
+    """Start background worker to refresh Tor data periodically (optional)"""
     collector = TorCollector()
+    
+    # Wait a bit before first refresh to let server start up
+    await asyncio.sleep(60)
     
     while True:
         try:
-            print("Refreshing Tor network data...")
+            print("Background worker: Refreshing Tor network data...")
             await collector.collect_all()
             await collector.cache_consensus()
-            print("Tor data refresh complete")
+            
+            # Clear relay map cache after refresh
+            from database.connection import redis_client
+            if redis_client:
+                try:
+                    await redis_client.delete("tor:relay_map")
+                except:
+                    pass
+            
+            print("Background worker: Tor data refresh complete")
         except Exception as e:
-            print(f"Error refreshing Tor data: {e}")
+            print(f"Background worker: Error refreshing Tor data: {e}")
         
-        # Wait for next refresh
+        # Wait for next refresh (default: 1 hour = 3600 seconds)
         await asyncio.sleep(settings.TOR_REFRESH_INTERVAL)
 

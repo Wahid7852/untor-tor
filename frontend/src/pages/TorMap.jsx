@@ -27,32 +27,41 @@ function TorMap() {
       // Try to get map data first (includes all relays)
       try {
         const mapResponse = await axios.get(`${API_BASE}/relays/map`)
-        if (mapResponse.data && mapResponse.data.nodes && mapResponse.data.nodes.length > 0) {
-          // Convert map nodes to relay format
-          const relayData = mapResponse.data.nodes.map(node => ({
-            id: node.id,
-            nickname: node.label,
-            ip_address: node.ip,
-            is_guard: node.type === 'guard',
-            is_exit: node.type === 'exit',
-            bandwidth: node.bandwidth || 1000,
-            country: node.country || 'Unknown'
-          }))
-          
-          // Filter by selected type
-          let filtered = relayData
-          if (selectedType === 'exit') {
-            filtered = relayData.filter(r => r.is_exit)
-          } else if (selectedType === 'guard') {
-            filtered = relayData.filter(r => r.is_guard)
+        if (mapResponse.data) {
+          // Check if we have nodes
+          if (mapResponse.data.nodes && mapResponse.data.nodes.length > 0) {
+            // Convert map nodes to relay format
+            const relayData = mapResponse.data.nodes.map(node => ({
+              id: node.id,
+              nickname: node.label,
+              ip_address: node.ip,
+              is_guard: node.type === 'guard',
+              is_exit: node.type === 'exit',
+              bandwidth: node.bandwidth || 1000,
+              country: node.country || 'Unknown'
+            }))
+            
+            // Filter by selected type
+            let filtered = relayData
+            if (selectedType === 'exit') {
+              filtered = relayData.filter(r => r.is_exit)
+            } else if (selectedType === 'guard') {
+              filtered = relayData.filter(r => r.is_guard)
+            }
+            
+            setRelays(filtered)
+            setLoading(false)
+            return
+          } else if (mapResponse.data.message) {
+            // Show message if no relays found
+            console.warn(mapResponse.data.message)
+            setRelays([])
+            setLoading(false)
+            return
           }
-          
-          setRelays(filtered)
-          setLoading(false)
-          return
         }
       } catch (mapError) {
-        console.log('Map endpoint failed, trying regular relays endpoint')
+        console.log('Map endpoint failed, trying regular relays endpoint:', mapError)
       }
       
       // Fallback to regular relays endpoint
@@ -191,6 +200,23 @@ function TorMap() {
     <div className="tor-map">
       <div className="container">
         <h1>Tor Network Map</h1>
+
+        {relays.length === 0 && !loading && (
+          <div className="card" style={{ marginBottom: '20px', padding: '20px', backgroundColor: '#fff3cd', border: '1px solid #ffc107' }}>
+            <h3>No Relays Found</h3>
+            <p>No Tor relays are currently loaded in the database.</p>
+            <p>To load Tor network data:</p>
+            <ol>
+              <li>Go to the Dashboard</li>
+              <li>Click "Refresh Tor Data" button</li>
+              <li>Wait for the data to load (this may take a minute)</li>
+              <li>Return to this page and click "Refresh"</li>
+            </ol>
+            <button className="btn btn-primary" onClick={fetchRelays} style={{ marginTop: '10px' }}>
+              Refresh Now
+            </button>
+          </div>
+        )}
 
         <div className="card">
           <div className="map-controls">

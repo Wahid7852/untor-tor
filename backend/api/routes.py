@@ -88,11 +88,14 @@ async def upload_pcap(
             flows = list(result.scalars().all())
         
         relay_result = await db.execute(select(Relay).where(Relay.is_valid == True))
-        known_relays = {r.ip_address for r in relay_result.scalars().all()}
+        relays_list = list(relay_result.scalars().all())
+        known_relays = {r.ip_address for r in relays_list}
         
-        TOR_PORTS = [
-            9001, 9030, 9050, 9051, 9150, 9151, 9100, 9101,
-            443, 80, 8443, 8080, 22, 21, 25, 110, 143, 993, 995, 587, 465
+        if not known_relays:
+            print("Warning: No relays found in database. User should refresh Tor data manually.")
+        
+        TOR_SPECIFIC_PORTS = [
+            9001, 9030, 9050, 9051, 9150, 9151, 9100, 9101
         ]
         
         predictions = ml_classifier.predict_batch(flows, threshold=0.15)
@@ -110,52 +113,50 @@ async def upload_pcap(
             
             if flow.dst_ip in known_relays or flow.src_ip in known_relays:
                 flow.is_tor_predicted = True
-                final_confidence = max(final_confidence, 0.95)
+                final_confidence = 0.95
                 ip_detected += 1
                 detection_reasons.append(f"IP match (relay: {flow.dst_ip if flow.dst_ip in known_relays else flow.src_ip})")
             
-            if flow.dst_port in TOR_PORTS or flow.src_port in TOR_PORTS:
-                if not flow.is_tor_predicted:
-                    flow.is_tor_predicted = True
-                    port_detected += 1
-                    detection_reasons.append(f"Port match (src: {flow.src_port}, dst: {flow.dst_port})")
+            elif flow.dst_port in TOR_SPECIFIC_PORTS or flow.src_port in TOR_SPECIFIC_PORTS:
+                flow.is_tor_predicted = True
+                port_detected += 1
+                detection_reasons.append(f"Tor port match (src: {flow.src_port}, dst: {flow.dst_port})")
+                if confidence > 0.7:
+                    final_confidence = min(0.9, confidence + 0.05)
                 else:
-                    port_detected += 1
-                final_confidence = max(final_confidence, 0.75)
+                    final_confidence = max(0.75, confidence)
             
-            # METHOD 3: ML-based detection
-            if is_tor:
-                if not flow.is_tor_predicted:
-                    flow.is_tor_predicted = True
-                    ml_detected += 1
-                    detection_reasons.append(f"ML (confidence: {confidence:.3f})")
-                final_confidence = max(final_confidence, confidence)
+            elif is_tor:
+                flow.is_tor_predicted = True
+                ml_detected += 1
+                detection_reasons.append(f"ML (confidence: {confidence:.3f})")
+                final_confidence = confidence
             
-            if not flow.is_tor_predicted:
+            elif not flow.is_tor_predicted:
                 if flow.entropy_score is not None and flow.entropy_score > 0.2:
                     flow.is_tor_predicted = True
-                    final_confidence = max(final_confidence, 0.6)
+                    final_confidence = max(confidence, 0.6) if confidence > 0.4 else 0.6
                     heuristic_detected += 1
                     detection_reasons.append(f"High entropy ({flow.entropy_score:.3f})")
                 
-                if not flow.is_tor_predicted and flow.iat_std is not None and flow.iat_std < 0.5:
+                elif not flow.is_tor_predicted and flow.iat_std is not None and flow.iat_std < 0.5:
                     if flow.entropy_score is not None and flow.entropy_score > 0.1:
                         flow.is_tor_predicted = True
-                        final_confidence = max(final_confidence, 0.55)
+                        final_confidence = max(confidence, 0.55) if confidence > 0.4 else 0.55
                         heuristic_detected += 1
                         detection_reasons.append(f"Consistent IAT (std: {flow.iat_std:.3f})")
                 
-                if not flow.is_tor_predicted and flow.burst_count is not None and flow.burst_count > 0:
+                elif not flow.is_tor_predicted and flow.burst_count is not None and flow.burst_count > 0:
                     if flow.packet_count and flow.packet_count > 2:
                         flow.is_tor_predicted = True
-                        final_confidence = max(final_confidence, 0.5)
+                        final_confidence = max(confidence, 0.5) if confidence > 0.4 else 0.5
                         pattern_detected += 1
                         detection_reasons.append(f"Burst pattern ({flow.burst_count} bursts)")
                 
-                if not flow.is_tor_predicted and flow.entropy_score is not None and flow.entropy_score > 0.1:
+                elif not flow.is_tor_predicted and flow.entropy_score is not None and flow.entropy_score > 0.1:
                     if flow.packet_count and flow.packet_count > 1:
                         flow.is_tor_predicted = True
-                        final_confidence = max(final_confidence, 0.5)
+                        final_confidence = max(confidence, 0.5) if confidence > 0.4 else 0.5
                         heuristic_detected += 1
                         detection_reasons.append(f"Medium entropy + packets ({flow.entropy_score:.3f}, {flow.packet_count} pkts)")
             
@@ -165,7 +166,7 @@ async def upload_pcap(
                     if 300 <= avg_packet_size <= 2000:
                         if flow.entropy_score and flow.entropy_score > 0.2:
                             flow.is_tor_predicted = True
-                            final_confidence = max(final_confidence, 0.45)
+                            final_confidence = max(confidence, 0.45) if confidence > 0.4 else 0.45
                             pattern_detected += 1
                             detection_reasons.append(f"Cell-like pattern (avg: {avg_packet_size:.0f} bytes)")
             
@@ -177,12 +178,14 @@ async def upload_pcap(
                 if not is_excluded and flow.protocol in ['TCP', 'UDP'] and flow.packet_count and flow.packet_count > 2:
                     if flow.dst_port >= 1024 or (flow.entropy_score and flow.entropy_score > 0.15):
                         flow.is_tor_predicted = True
-                        final_confidence = max(final_confidence, 0.4)
+                        final_confidence = max(confidence, 0.4) if confidence > 0.3 else 0.4
                         heuristic_detected += 1
                         detection_reasons.append(f"Last resort: TCP/UDP multi-packet ({flow.packet_count} pkts)")
             
-            # Set final confidence
-            flow.tor_confidence = final_confidence
+            if not flow.is_tor_predicted:
+                flow.tor_confidence = confidence if confidence else 0.0
+            else:
+                flow.tor_confidence = final_confidence
             
             if flow.is_tor_predicted:
                 tor_flows.append({
@@ -265,7 +268,8 @@ async def analyze_flow(
     analysis_result = await correlation_engine.correlate_flow(
         flow, 
         pcap_path=pcap_path if pcap_path and os.path.exists(pcap_path) else None,
-        all_flows=all_tor_flows
+        all_flows=all_tor_flows,
+        db=db
     )
     
     if not analysis_result:
@@ -481,21 +485,42 @@ async def get_relays(
 async def get_relay_map(
     db: AsyncSession = Depends(get_db)
 ):
-    """Get Tor network map for visualization"""
+    """Get Tor network map for visualization - uses cached data when available"""
     from database.connection import redis_client
+    
     if redis_client:
         try:
             cached = await redis_client.get("tor:relay_map")
             if cached:
                 import json
-                return json.loads(cached)
-        except:
+                cached_data = json.loads(cached)
+                # Only return cached data if it has nodes
+                if cached_data.get("nodes") and len(cached_data["nodes"]) > 0:
+                    print("Returning cached relay map data")
+                    return cached_data
+        except Exception as e:
+            print(f"Error reading cached relay map: {e}")
             pass
     
+    # Try to get valid relays first, fall back to all relays if none are marked valid
     result = await db.execute(
         select(Relay).where(Relay.is_valid == True)
     )
     relays = list(result.scalars().all())
+    
+    # If no valid relays found, try getting all relays (might be a flag issue)
+    if not relays:
+        result_all = await db.execute(select(Relay))
+        relays = list(result_all.scalars().all())
+    
+    if not relays:
+        # Return empty structure with message
+        return {
+            "nodes": [],
+            "edges": [],
+            "message": "No relays found. Click 'Refresh Tor Data' in the dashboard to load Tor network data.",
+            "total": 0
+        }
     
     map_data = {
         "nodes": [
@@ -511,14 +536,18 @@ async def get_relay_map(
             }
             for r in relays
         ],
-        "edges": []
+        "edges": [],
+        "total": len(relays)
     }
     
+    # Cache for 30 minutes (1800 seconds)
     if redis_client:
         try:
             import json
             await redis_client.setex("tor:relay_map", 1800, json.dumps(map_data))
-        except:
+            print(f"Cached relay map with {len(relays)} relays for 30 minutes")
+        except Exception as e:
+            print(f"Error caching relay map: {e}")
             pass
     
     return map_data
@@ -660,11 +689,80 @@ async def generate_report(
 
 @router.post("/refresh-tor-data")
 async def refresh_tor_data():
-    """Manually refresh Tor network data"""
-    await tor_collector.collect_all()
-    await tor_collector.cache_consensus()
-    
-    return {"message": "Tor data refreshed successfully"}
+    """Manually refresh Tor network data (forces refresh regardless of cache)"""
+    try:
+        print("Starting manual Tor data refresh (forced)...")
+        await tor_collector.collect_all(force=True)
+        await tor_collector.cache_consensus()
+        
+        # Clear all Tor-related caches
+        from database.connection import redis_client
+        if redis_client:
+            try:
+                # Clear relay map and other caches
+                await redis_client.delete("tor:relay_map")
+                await redis_client.delete("tor:relays:ip_addresses")
+                print("Cleared Tor data caches")
+            except:
+                pass
+        
+        from database.connection import AsyncSessionLocal
+        from sqlalchemy import select, func
+        async with AsyncSessionLocal() as db:
+            result_all = await db.execute(select(func.count(Relay.id)))
+            total_count = result_all.scalar() or 0
+            
+            result_valid = await db.execute(select(func.count(Relay.id)).where(Relay.is_valid == True))
+            valid_count = result_valid.scalar() or 0
+            
+            result_guards = await db.execute(select(func.count(Relay.id)).where(Relay.is_guard == True))
+            guard_count = result_guards.scalar() or 0
+            
+            result_exits = await db.execute(select(func.count(Relay.id)).where(Relay.is_exit == True))
+            exit_count = result_exits.scalar() or 0
+            
+            result_middle = await db.execute(
+                select(func.count(Relay.id)).where(
+                    (Relay.is_guard == False) & 
+                    (Relay.is_exit == False) & 
+                    (Relay.is_valid == True)
+                )
+            )
+            middle_count = result_middle.scalar() or 0
+            
+            relay_count = valid_count if valid_count > 0 else total_count
+        
+        return {
+            "message": "Tor data refreshed successfully",
+            "relays_loaded": relay_count,
+            "total_relays": total_count,
+            "guards": guard_count,
+            "exits": exit_count,
+            "middle": middle_count,
+            "valid": valid_count,
+            "success": True
+        }
+    except Exception as e:
+        import traceback
+        error_details = traceback.format_exc()
+        error_msg = str(e)
+        print(f"ERROR refreshing Tor data: {error_msg}")
+        print(f"Full traceback:\n{error_details}")
+        
+        # Provide more helpful error message
+        if "ASN" in error_msg or "asn" in error_msg.lower():
+            detail_msg = f"ASN parsing error: {error_msg}. Check server logs for details."
+        elif "timeout" in error_msg.lower():
+            detail_msg = f"Timeout error: {error_msg}. The Onionoo API may be slow."
+        elif "500" in error_msg or "status" in error_msg.lower():
+            detail_msg = f"API error: {error_msg}. Check server logs for details."
+        else:
+            detail_msg = f"Error refreshing Tor data: {error_msg}. Check server logs for full details."
+        
+        raise HTTPException(
+            status_code=500,
+            detail=detail_msg
+        )
 
 
 @router.post("/start-live-capture")

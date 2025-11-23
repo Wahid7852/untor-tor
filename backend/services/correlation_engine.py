@@ -9,13 +9,36 @@ except ImportError:
     # Fallback if fastdtw not available
     def fastdtw(sig1, sig2, dist):
         return (np.linalg.norm(sig1 - sig2), None)
-from typing import List, Tuple, Optional, Dict
+from typing import List, Tuple, Optional, Dict, Any
+import json
 from database.models import Flow, Relay, AnalysisResult
-from database.connection import AsyncSessionLocal
+from database.connection import AsyncSessionLocal, get_redis
+from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from services.tor_collector import TorCollector
 from services.side_channel_analyzer import SideChannelAnalyzer
 from config.settings import settings
+
+
+def make_json_serializable(obj: Any) -> Any:
+    """Recursively convert numpy types and other non-JSON-serializable types to native Python types"""
+    if isinstance(obj, (np.integer, np.int_, np.intc, np.intp, np.int8, np.int16, np.int32, np.int64)):
+        return int(obj)
+    elif isinstance(obj, (np.floating, np.float_, np.float16, np.float32, np.float64)):
+        return float(obj)
+    elif isinstance(obj, (np.bool_, np.bool8)):
+        return bool(obj)
+    elif isinstance(obj, np.ndarray):
+        return obj.tolist()
+    elif isinstance(obj, dict):
+        return {key: make_json_serializable(value) for key, value in obj.items()}
+    elif isinstance(obj, (list, tuple)):
+        return [make_json_serializable(item) for item in obj]
+    elif isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    else:
+        # Try to convert to string as last resort
+        return str(obj)
 
 
 class CorrelationEngine:
@@ -74,6 +97,7 @@ class CorrelationEngine:
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select
             
+            # Check IP match first (most specific, no cache needed)
             ip_match_result = await db.execute(
                 select(Relay).where(
                     Relay.ip_address == flow.dst_ip,
@@ -85,6 +109,7 @@ class CorrelationEngine:
             if ip_match:
                 return (ip_match, 0.95)
             
+            # Use cached active exits if available
             active_exits = await self.tor_collector.get_active_exits(
                 flow.start_time,
                 flow.end_time
@@ -139,31 +164,50 @@ class CorrelationEngine:
         
         return None
     
-    async def correlate_flow(self, flow: Flow, pcap_path: Optional[str] = None, all_flows: Optional[List[Flow]] = None) -> Optional[AnalysisResult]:
-        """Correlate a flow with Tor network and create analysis result"""
+    async def correlate_flow(self, flow: Flow, pcap_path: Optional[str] = None, all_flows: Optional[List[Flow]] = None, db: Optional[AsyncSession] = None) -> Optional[AnalysisResult]:
+        """Correlate a flow with Tor network and create analysis result
+        
+        Args:
+            flow: Flow to analyze
+            pcap_path: Optional path to PCAP file for side-channel analysis
+            all_flows: Optional list of all flows for context
+            db: Optional database session to use (if None, creates a new one)
+        """
+        # Use provided session or create a new one
+        use_provided_session = db is not None
+        
+        if use_provided_session:
+            # Use the provided session
+            return await self._correlate_flow_with_session(flow, pcap_path, db, commit=False)
+        else:
+            # Create a new session
+            async with AsyncSessionLocal() as db:
+                return await self._correlate_flow_with_session(flow, pcap_path, db, commit=True)
+    
+    async def _correlate_flow_with_session(self, flow: Flow, pcap_path: Optional[str], db: AsyncSession, commit: bool = True) -> Optional[AnalysisResult]:
+        """Internal method to correlate flow with a specific session"""
         exit_match = await self.find_matching_exit(flow)
         
         if not exit_match:
-            async with AsyncSessionLocal() as db:
-                from sqlalchemy import select
-                fallback_result = await db.execute(
-                    select(Relay).where(
-                        Relay.is_exit == True,
-                        Relay.is_valid == True
-                    ).order_by(Relay.bandwidth.desc()).limit(1)
+            from sqlalchemy import select
+            fallback_result = await db.execute(
+                select(Relay).where(
+                    Relay.is_exit == True,
+                    Relay.is_valid == True
+                ).order_by(Relay.bandwidth.desc()).limit(1)
+            )
+            fallback_exit = fallback_result.scalar_one_or_none()
+            if fallback_exit:
+                exit_match = (fallback_exit, 0.2)
+            else:
+                any_exit_result = await db.execute(
+                    select(Relay).where(Relay.is_exit == True).limit(1)
                 )
-                fallback_exit = fallback_result.scalar_one_or_none()
-                if fallback_exit:
-                    exit_match = (fallback_exit, 0.2)
+                any_exit = any_exit_result.scalar_one_or_none()
+                if any_exit:
+                    exit_match = (any_exit, 0.1)
                 else:
-                    any_exit_result = await db.execute(
-                        select(Relay).where(Relay.is_exit == True).limit(1)
-                    )
-                    any_exit = any_exit_result.scalar_one_or_none()
-                    if any_exit:
-                        exit_match = (any_exit, 0.1)
-                    else:
-                        return None
+                    return None
         
         exit_relay, exit_score = exit_match
         
@@ -199,35 +243,48 @@ class CorrelationEngine:
                     'observed_os_fingerprint': device_correlation.observed_os_fingerprint,
                     'correlated_non_tor_packets': device_correlation.correlated_non_tor_packets[:5]
                 }
+                # Ensure all values are JSON-serializable (convert numpy types, etc.)
+                side_channel_correlation = make_json_serializable(side_channel_correlation)
                 
-                flow.probable_same_device = device_correlation.probable_same_device
-                flow.device_correlation_score = device_correlation.correlation_score
-                flow.os_fingerprint = device_correlation.observed_os_fingerprint
+                # Update flow attributes - these will be committed by the caller's session
+                flow.probable_same_device = bool(device_correlation.probable_same_device)  # Ensure Python bool
+                flow.device_correlation_score = float(device_correlation.correlation_score)  # Ensure Python float
+                flow.os_fingerprint = make_json_serializable(device_correlation.observed_os_fingerprint)
                 flow.side_channel_metadata = side_channel_correlation
             except Exception:
                 pass
         
-        async with AsyncSessionLocal() as db:
-            result = AnalysisResult(
-                flow_id=flow.id,
-                exit_fingerprint=exit_relay.id,
-                exit_match_score=exit_score,
-                guard_fingerprint=path_result.get('guard'),
-                middle_fingerprint=path_result.get('middle'),
-                path_confidence=path_result.get('confidence', exit_score),
-                guard_confidence=path_result.get('guard_confidence', 0.0),
-                dtw_distance=exit_score,
-                timing_correlation=exit_score,
-                path_reasoning=path_result.get('reasoning', {}),
-                alternative_paths=path_result.get('alternatives', []),
-                device_attribution_confidence=device_attribution_confidence,
-                side_channel_correlation=side_channel_correlation
-            )
-            db.add(result)
+        # Ensure all JSON fields are properly serializable
+        path_reasoning = make_json_serializable(path_result.get('reasoning', {}))
+        alternative_paths = make_json_serializable(path_result.get('alternatives', []))
+        side_channel_correlation_clean = make_json_serializable(side_channel_correlation) if side_channel_correlation else None
+        
+        result = AnalysisResult(
+            flow_id=flow.id,
+            exit_fingerprint=exit_relay.id,
+            exit_match_score=float(exit_score),
+            guard_fingerprint=path_result.get('guard'),
+            middle_fingerprint=path_result.get('middle'),
+            path_confidence=float(path_result.get('confidence', exit_score)),
+            guard_confidence=float(path_result.get('guard_confidence', 0.0)),
+            dtw_distance=float(exit_score),
+            timing_correlation=float(exit_score),
+            path_reasoning=path_reasoning,
+            alternative_paths=alternative_paths,
+            device_attribution_confidence=float(device_attribution_confidence) if device_attribution_confidence is not None else None,
+            side_channel_correlation=side_channel_correlation_clean
+        )
+        db.add(result)
+        
+        if commit:
             await db.commit()
             await db.refresh(result)
-            
-            return result
+        else:
+            # If using provided session, just flush to get the ID
+            await db.flush()
+            await db.refresh(result)
+        
+        return result
     
     def initialize_side_channel_analyzer(self, pcap_path: str, tor_flows: List[Dict]):
         """Initialize side-channel analyzer with PCAP and Tor flows"""
@@ -235,28 +292,71 @@ class CorrelationEngine:
         self.side_channel_analyzer.extract_non_tor_packets(pcap_path)
         self.side_channel_analyzer.extract_tor_packet_timings(tor_flows)
     
+    async def _get_cached_relays(self, cache_key: str, query_func, db: AsyncSession):
+        """Get cached relays or query and cache them"""
+        redis = await get_redis()
+        if redis:
+            try:
+                cached = await redis.get(cache_key)
+                if cached:
+                    import json
+                    relay_ids = json.loads(cached)
+                    # Fetch full relay objects
+                    from sqlalchemy import select
+                    result = await db.execute(
+                        select(Relay).where(Relay.id.in_(relay_ids))
+                    )
+                    return list(result.scalars().all())
+            except Exception:
+                pass
+        
+        # Query database
+        relays = await query_func(db)
+        
+        # Cache relay IDs for 30 minutes
+        if redis and relays:
+            try:
+                relay_ids = [r.id for r in relays]
+                await redis.setex(
+                    cache_key,
+                    1800,  # 30 minutes
+                    json.dumps(relay_ids)
+                )
+            except Exception:
+                pass
+        
+        return relays
+    
     async def reconstruct_path(self, flow: Flow, exit_relay: Relay, exit_score: float) -> dict:
-        """Reconstruct guard -> middle -> exit path"""
+        """Reconstruct guard -> middle -> exit path (with caching)"""
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select
             import random
             
-            guard_result = await db.execute(
-                select(Relay).where(
-                    Relay.is_guard == True,
-                    Relay.is_valid == True
-                ).limit(100)
-            )
-            guards = list(guard_result.scalars().all())
+            # Use cached guards
+            async def get_guards(db):
+                result = await db.execute(
+                    select(Relay).where(
+                        Relay.is_guard == True,
+                        Relay.is_valid == True
+                    ).limit(100)
+                )
+                return list(result.scalars().all())
             
-            middle_result = await db.execute(
-                select(Relay).where(
-                    Relay.is_middle == True,
-                    Relay.is_valid == True,
-                    Relay.id != exit_relay.id
-                ).limit(100)
-            )
-            middles = list(middle_result.scalars().all())
+            guards = await self._get_cached_relays("tor:relays:guards", get_guards, db)
+            
+            # Use cached middles
+            async def get_middles(db):
+                result = await db.execute(
+                    select(Relay).where(
+                        Relay.is_middle == True,
+                        Relay.is_valid == True,
+                        Relay.id != exit_relay.id
+                    ).limit(100)
+                )
+                return list(result.scalars().all())
+            
+            middles = await self._get_cached_relays("tor:relays:middles", get_middles, db)
             
             if not guards or not middles:
                 return {
