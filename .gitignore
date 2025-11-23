@@ -1,0 +1,105 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual Environment
+venv/
+env/
+ENV/
+.venv
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# Database
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs
+*.log
+logs/
+*.log.*
+
+# PCAP files (keep structure, ignore large files)
+*.pcap
+*.pcapng
+!backend/tor_capture.pcap  # Example file
+captures/
+
+# Uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Models
+*.pkl
+*.h5
+*.model
+!backend/models/tor_classifier.pkl  # Keep example
+
+# Secure files
+.secure/
+keyfile*
+*.asc
+*checksum
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+*.backup
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build outputs
+frontend/dist/
+frontend/build/
+
+# Coverage
+.coverage
+htmlcov/
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Project specific
+backend/workers/__pycache__/
+backend/services/__pycache__/
+backend/api/__pycache__/
+backend/database/__pycache__/

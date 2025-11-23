@@ -1,0 +1,553 @@
+import React, { useState, useEffect } from 'react'
+import axios from 'axios'
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import './Dashboard.css'
+
+const API_BASE = '/api/v1'
+
+function Dashboard() {
+  const [stats, setStats] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [uploading, setUploading] = useState(false)
+  const [uploadResult, setUploadResult] = useState(null)
+  const [capturing, setCapturing] = useState(false)
+  const [captureStatus, setCaptureStatus] = useState(null)
+  const [interfaces, setInterfaces] = useState([])
+  const [selectedInterface, setSelectedInterface] = useState(null)
+  const [torStatus, setTorStatus] = useState(null)
+
+  useEffect(() => {
+    fetchStats()
+    fetchInterfaces()
+    checkCaptureStatus()
+    fetchTorStatus()
+    
+    // Set up WebSocket connection
+    const ws = new WebSocket('ws://localhost:8000/api/v1/ws')
+    
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data)
+      if (data.type === 'stats') {
+        setStats(prev => ({
+          ...prev,
+          total_flows: data.total_flows,
+          tor_flows: data.tor_flows
+        }))
+      }
+    }
+
+    // Poll capture status if capturing
+    const statusInterval = setInterval(() => {
+      if (capturing) {
+        checkCaptureStatus()
+      }
+    }, 2000)
+
+    return () => {
+      ws.close()
+      clearInterval(statusInterval)
+    }
+  }, [capturing])
+  
+  const fetchInterfaces = async () => {
+    try {
+      const response = await axios.get(`${API_BASE}/network-interfaces`)
+      setInterfaces(response.data.interfaces || [])
+      if (response.data.interfaces && response.data.interfaces.length > 0) {
+        setSelectedInterface(response.data.interfaces[0])
+      }
+      // Also get Tor status from this endpoint
+      if (response.data.tor_running !== undefined) {
+        setTorStatus({
+          running: response.data.tor_running,
+          message: response.data.tor_message,
+          browser_running: response.data.tor_browser_running,
+          socks_port: response.data.tor_socks_port
+        })
+      }
+    } catch (error) {
+      console.error('Error fetching interfaces:', error)
+    }
+  }
+  
+  const fetchTorStatus = async () => {
+    try {
+      const response = await axios.get(`${API_BASE}/tor-status`)
+      setTorStatus({
+        running: response.data.tor_running,
+        message: response.data.tor_message,
+        browser_running: response.data.tor_browser_running,
+        socks_port: response.data.tor_socks_port,
+        recommendation: response.data.recommendation
+      })
+    } catch (error) {
+      console.error('Error fetching Tor status:', error)
+    }
+  }
+  
+  const generateTestTraffic = async () => {
+    try {
+      const response = await axios.post(`${API_BASE}/generate-tor-traffic`)
+      if (response.data.success) {
+        alert('Success! Tor traffic generated. ' + response.data.message)
+      } else {
+        alert('Failed to generate traffic: ' + response.data.message)
+      }
+      fetchTorStatus()
+    } catch (error) {
+      alert('Error: ' + (error.response?.data?.detail || error.message))
+    }
+  }
+  
+  const checkCaptureStatus = async () => {
+    try {
+      const response = await axios.get(`${API_BASE}/live-capture-status`)
+      setCaptureStatus(response.data)
+      setCapturing(response.data.capturing || false)
+      
+      // If capture just finished, process the PCAP
+      if (!response.data.capturing && response.data.output_path && captureStatus?.capturing) {
+        // Capture just finished - file is saved, user can upload manually
+      }
+    } catch (error) {
+      console.error('Error checking capture status:', error)
+    }
+  }
+  
+  // processCapturedPcap removed - no longer auto-processing captures
+  
+  const startLiveCapture = async (duration = 60) => {
+    try {
+      setCapturing(true)
+      setUploadResult(null)
+      
+      // Always use 60 seconds
+      const response = await axios.post(`${API_BASE}/auto-capture-and-analyze`, {
+        duration: 60,  // Always 60 seconds
+        interface: selectedInterface
+      })
+      
+      setUploadResult({
+        success: true,
+        message: `Started capturing Tor traffic for 60 seconds...`
+      })
+      
+      // Poll for completion
+      const checkInterval = setInterval(async () => {
+        const statusResponse = await axios.get(`${API_BASE}/live-capture-status`)
+        if (!statusResponse.data.capturing) {
+          clearInterval(checkInterval)
+          setCapturing(false)
+          
+          // Stop capture and get file location (no auto-processing)
+          try {
+            const stopResponse = await axios.post(`${API_BASE}/stop-live-capture`)
+            if (stopResponse.data.success) {
+              const filename = stopResponse.data.pcap_filename || 'captured file'
+              const location = stopResponse.data.pcap_absolute_path || stopResponse.data.pcap_path
+              setUploadResult({
+                success: true,
+                message: `Capture complete! PCAP saved: ${filename}\nLocation: ${location}\n\nUpload this file manually to analyze.`
+              })
+            }
+          } catch (error) {
+            setUploadResult({
+              success: false,
+              message: 'Error stopping capture: ' + (error.response?.data?.detail || error.message)
+            })
+          }
+        }
+      }, 2000)
+      
+      // Stop polling after duration + buffer
+      setTimeout(() => {
+        clearInterval(checkInterval)
+        if (capturing) {
+          stopLiveCapture()
+        }
+      }, (duration + 10) * 1000)
+      
+    } catch (error) {
+      setCapturing(false)
+      setUploadResult({
+        success: false,
+        message: error.response?.data?.detail || 'Error starting capture: ' + error.message
+      })
+    }
+  }
+  
+  const stopLiveCapture = async () => {
+    try {
+      const response = await axios.post(`${API_BASE}/stop-live-capture`)
+      setCapturing(false)
+      
+      if (response.data.success) {
+        const filename = response.data.pcap_filename || 'captured file'
+        const location = response.data.pcap_absolute_path || response.data.pcap_path || response.data.file_location
+        setUploadResult({
+          success: true,
+          message: `Capture stopped! PCAP saved: ${filename}\nLocation: ${location}\n\nUpload this file manually to analyze.`
+        })
+      } else {
+        setUploadResult({
+          success: false,
+          message: response.data.message || 'Capture stopped but file not found'
+        })
+      }
+    } catch (error) {
+      setCapturing(false)
+      setUploadResult({
+        success: false,
+        message: 'Error stopping capture: ' + (error.response?.data?.detail || error.message)
+      })
+    }
+  }
+  
+
+  const fetchStats = async () => {
+    try {
+      const [flowsRes, resultsRes, guardsRes] = await Promise.all([
+        axios.get(`${API_BASE}/flows?limit=1`),
+        axios.get(`${API_BASE}/analysis-results?limit=1`),
+        axios.get(`${API_BASE}/guard-estimates?limit=5`)
+      ])
+
+      setStats({
+        total_flows: flowsRes.data.total || 0,
+        tor_flows: flowsRes.data.flows.filter(f => f.is_tor).length,
+        analysis_results: resultsRes.data.total || 0,
+        top_guards: guardsRes.data.guards.length
+      })
+    } catch (error) {
+      console.error('Error fetching stats:', error)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files[0]
+    if (!file) return
+
+    // Check file size before upload (client-side check)
+    const maxSize = 1024 * 1024 * 1024 // 1GB
+    if (file.size > maxSize) {
+      const fileSizeMB = (file.size / (1024 * 1024)).toFixed(2)
+      const maxSizeMB = (maxSize / (1024 * 1024)).toFixed(2)
+      setUploadResult({
+        success: false,
+        message: `File too large: ${fileSizeMB}MB exceeds maximum of ${maxSizeMB}MB`
+      })
+      return
+    }
+
+    setUploading(true)
+    setUploadResult(null)
+
+    const formData = new FormData()
+    formData.append('file', file)
+
+    try {
+      const response = await axios.post(`${API_BASE}/upload-pcap`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' },
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
+        onUploadProgress: (progressEvent) => {
+          if (progressEvent.total) {
+            const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total)
+            setUploadResult({
+              success: true,
+              message: `Uploading... ${percentCompleted}%`
+            })
+          }
+        }
+      })
+
+      setUploadResult({
+        success: true,
+        message: `Uploaded successfully! Extracted ${response.data.flows_extracted} flows, detected ${response.data.tor_flows_detected} Tor flows.`
+      })
+
+      // Trigger analysis
+      if (response.data.tor_flows_detected > 0) {
+        await axios.post(`${API_BASE}/analyze-all`)
+      }
+
+      fetchStats()
+    } catch (error) {
+      setUploadResult({
+        success: false,
+        message: error.response?.data?.detail || 'Upload failed'
+      })
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  if (loading) {
+    return <div className="loading">Loading dashboard...</div>
+  }
+
+  const chartData = [
+    { name: 'Total Flows', value: stats?.total_flows || 0 },
+    { name: 'Tor Flows', value: stats?.tor_flows || 0 },
+    { name: 'Analysis Results', value: stats?.analysis_results || 0 }
+  ]
+
+  return (
+    <div className="dashboard">
+      <div className="container">
+        <h1>Dashboard</h1>
+
+        <div className="card">
+          <h2>Upload PCAP File</h2>
+          <div className="upload-section">
+            <input
+              type="file"
+              accept=".pcap,.pcapng"
+              onChange={handleFileUpload}
+              disabled={uploading}
+              id="pcap-upload"
+            />
+            <label htmlFor="pcap-upload" className="btn btn-primary">
+              {uploading ? 'Uploading...' : 'Choose PCAP File'}
+            </label>
+          </div>
+          {uploadResult && (
+            <div className={uploadResult.success ? 'success' : 'error'}>
+              {uploadResult.message}
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <h2>Live Tor Traffic Capture</h2>
+          <p style={{ marginBottom: '15px', color: '#666' }}>
+            Don't have a PCAP file? Automatically capture Tor traffic from your system.
+          </p>
+          
+          {torStatus && (
+            <div style={{ 
+              marginBottom: '15px', 
+              padding: '10px', 
+              backgroundColor: torStatus.running ? '#d4edda' : '#f8d7da',
+              border: `1px solid ${torStatus.running ? '#c3e6cb' : '#f5c6cb'}`,
+              borderRadius: '4px'
+            }}>
+              <strong>Tor Status:</strong> {torStatus.running ? '✓ Running' : '✗ Not Running'}
+              <br />
+              <small>{torStatus.message}</small>
+              {torStatus.recommendation && (
+                <>
+                  <br />
+                  <small style={{ color: '#856404' }}>{torStatus.recommendation}</small>
+                </>
+              )}
+              {!torStatus.running && (
+                <div style={{ marginTop: '10px' }}>
+                  <button
+                    className="btn btn-sm btn-info"
+                    onClick={generateTestTraffic}
+                    style={{ fontSize: '0.85em', padding: '5px 10px' }}
+                  >
+                    Generate Test Traffic
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          
+          {!capturing ? (
+            <div>
+              {interfaces.length > 0 && (
+                <div style={{ marginBottom: '15px' }}>
+                  <label style={{ display: 'block', marginBottom: '5px' }}>
+                    Network Interface:
+                  </label>
+                  <select
+                    value={selectedInterface || ''}
+                    onChange={(e) => setSelectedInterface(e.target.value)}
+                    style={{ padding: '8px', width: '100%', maxWidth: '300px' }}
+                  >
+                    {interfaces.map(iface => (
+                      <option key={iface} value={iface}>{iface}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              
+              <div style={{ marginBottom: '15px' }}>
+                <label style={{ display: 'block', marginBottom: '5px' }}>
+                  Capture Duration: <strong>60 seconds</strong> (fixed)
+                </label>
+                <p style={{ fontSize: '0.85em', color: '#666', marginTop: '5px' }}>
+                  All captures run for exactly 60 seconds
+                </p>
+              </div>
+              
+              <button
+                className="btn btn-success"
+                onClick={() => {
+                  startLiveCapture(60)  // Always 60 seconds
+                }}
+                disabled={capturing || uploading || (torStatus && !torStatus.running)}
+                title={torStatus && !torStatus.running ? 'Start Tor first to capture traffic' : ''}
+              >
+                Start Live Capture (60s)
+              </button>
+              
+              <p style={{ marginTop: '15px', fontSize: '0.9em', color: '#666' }}>
+                <strong>Note:</strong> Live capture requires root privileges or CAP_NET_RAW capability.
+                The system will automatically detect and capture Tor traffic.
+              </p>
+            </div>
+          ) : (
+            <div>
+              <div style={{ marginBottom: '15px' }}>
+                <p><strong>Status:</strong> Capturing Tor traffic...</p>
+                {captureStatus && (
+                  <div style={{ fontSize: '0.9em', color: '#666', marginTop: '10px' }}>
+                    <p>Duration: {Math.floor(captureStatus.duration || 0)}s</p>
+                    <p>Packets captured: {captureStatus.packet_count || 0}</p>
+                    <p>Tor packets: {captureStatus.tor_packet_count || 0}</p>
+                  </div>
+                )}
+              </div>
+              
+              <button
+                className="btn btn-danger"
+                onClick={stopLiveCapture}
+              >
+                Stop Capture
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="stats-grid">
+          <div className="stat-card">
+            <h3>Total Flows</h3>
+            <p className="stat-value">{stats?.total_flows || 0}</p>
+          </div>
+          <div className="stat-card">
+            <h3>Tor Flows Detected</h3>
+            <p className="stat-value">{stats?.tor_flows || 0}</p>
+          </div>
+          <div className="stat-card">
+            <h3>Analysis Results</h3>
+            <p className="stat-value">{stats?.analysis_results || 0}</p>
+          </div>
+          <div className="stat-card">
+            <h3>Top Guard Estimates</h3>
+            <p className="stat-value">{stats?.top_guards || 0}</p>
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>Flow Statistics</h2>
+          <ResponsiveContainer width="100%" height={300}>
+            <BarChart data={chartData}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="name" />
+              <YAxis />
+              <Tooltip />
+              <Legend />
+              <Bar dataKey="value" fill="#3498db" />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="card">
+          <h2>Quick Actions</h2>
+          <div className="actions-grid">
+            <button
+              className="btn btn-primary"
+              onClick={async (e) => {
+                const button = e.target
+                const originalText = button.textContent
+                try {
+                  button.disabled = true
+                  button.textContent = 'Analyzing...'
+                  
+                  const response = await axios.post(`${API_BASE}/analyze-all`)
+                  
+                  button.textContent = originalText
+                  button.disabled = false
+                  
+                  alert(`Analysis complete!\n\nTotal flows: ${response.data.total_flows || 0}\nAnalyzed: ${response.data.analyzed || 0}\n\nCheck Analysis Results page for details.`)
+                  fetchStats()
+                } catch (error) {
+                  button.disabled = false
+                  button.textContent = originalText
+                  alert('Error starting analysis: ' + (error.response?.data?.detail || error.message))
+                }
+              }}
+            >
+              Analyze All Flows
+            </button>
+            <button
+              className="btn btn-danger"
+              onClick={async (e) => {
+                const button = e.target
+                const originalText = button.textContent
+                
+                // Confirmation dialog
+                const confirmed = window.confirm(
+                  `Are you sure you want to delete ALL flows from the database?\n\n` +
+                  `This action cannot be undone!\n\n` +
+                  `Total flows: ${stats?.total_flows || 0}`
+                )
+                
+                if (!confirmed) {
+                  return
+                }
+                
+                try {
+                  button.disabled = true
+                  button.textContent = 'Deleting...'
+                  
+                  const response = await axios.delete(`${API_BASE}/flows/clear-all`)
+                  
+                  button.textContent = originalText
+                  button.disabled = false
+                  
+                  alert(`Success!\n\n${response.data.message || `Deleted ${response.data.deleted_count || 0} flows`}`)
+                  fetchStats()
+                } catch (error) {
+                  button.disabled = false
+                  button.textContent = originalText
+                  alert('Error clearing flows: ' + (error.response?.data?.detail || error.message))
+                }
+              }}
+            >
+              Clear All Flows
+            </button>
+            <button
+              className="btn btn-success"
+              onClick={async () => {
+                try {
+                  await axios.post(`${API_BASE}/refresh-tor-data`)
+                  alert('Tor data refreshed!')
+                } catch (error) {
+                  alert('Error refreshing data: ' + error.message)
+                }
+              }}
+            >
+              Refresh Tor Data
+            </button>
+            <a
+              href={`${API_BASE}/generate-report`}
+              className="btn btn-primary"
+              target="_blank"
+            >
+              Download PDF Report
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export default Dashboard
+

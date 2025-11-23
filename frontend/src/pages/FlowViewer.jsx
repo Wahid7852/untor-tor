@@ -1,0 +1,301 @@
+import React, { useState, useEffect } from 'react'
+import axios from 'axios'
+import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import './FlowViewer.css'
+
+const API_BASE = '/api/v1'
+
+function FlowViewer() {
+  const [flows, setFlows] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [selectedFlow, setSelectedFlow] = useState(null)
+  const [analysisResult, setAnalysisResult] = useState(null)
+  const [torOnly, setTorOnly] = useState(false)
+  const [page, setPage] = useState(0)
+  const pageSize = 20
+
+  useEffect(() => {
+    fetchFlows()
+  }, [torOnly, page])
+
+  const fetchFlows = async () => {
+    setLoading(true)
+    try {
+      const response = await axios.get(
+        `${API_BASE}/flows?skip=${page * pageSize}&limit=${pageSize}&tor_only=${torOnly}`
+      )
+      setFlows(response.data.flows)
+    } catch (error) {
+      console.error('Error fetching flows:', error)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const analyzeFlow = async (flowId) => {
+    try {
+      const response = await axios.post(`${API_BASE}/analyze-flow/${flowId}`)
+      const data = response.data
+      
+      if (data.success) {
+        // Fetch the analysis result to display
+        await fetchAnalysisResult(flowId)
+        alert(`Analysis complete!\n\nExit Node: ${data.exit_fingerprint?.substring(0, 16)}...\nGuard Node: ${data.guard_fingerprint?.substring(0, 16) || 'N/A'}...\nConfidence: ${(data.confidence * 100).toFixed(1)}%\nExit Match Score: ${data.exit_match_score?.toFixed(3) || 'N/A'}\n\nView full results below or in Analysis Results page.`)
+        fetchFlows()
+      } else {
+        alert(data.message || 'Analysis failed')
+      }
+    } catch (error) {
+      const errorMsg = error.response?.data?.detail || error.response?.data?.message || error.message
+      alert('Error analyzing flow: ' + errorMsg)
+    }
+  }
+
+  const fetchAnalysisResult = async (flowId) => {
+    try {
+      const response = await axios.get(`${API_BASE}/analysis-results?flow_id=${flowId}`)
+      if (response.data.results && response.data.results.length > 0) {
+        setAnalysisResult(response.data.results[0])
+      } else {
+        setAnalysisResult(null)
+      }
+    } catch (error) {
+      console.error('Error fetching analysis result:', error)
+      setAnalysisResult(null)
+    }
+  }
+
+  useEffect(() => {
+    if (selectedFlow) {
+      fetchAnalysisResult(selectedFlow.id)
+    } else {
+      setAnalysisResult(null)
+    }
+  }, [selectedFlow])
+
+  if (loading) {
+    return <div className="loading">Loading flows...</div>
+  }
+
+  // Group flows by time bucket (1 second intervals) for better visualization
+  const timelineDataMap = new Map()
+  flows
+    .filter(f => f.start_time)
+    .forEach(f => {
+      const date = new Date(f.start_time)
+      const timeKey = date.toISOString().substring(0, 19) // YYYY-MM-DDTHH:mm:ss
+      const timeLabel = date.toLocaleString() // Full datetime
+      
+      if (!timelineDataMap.has(timeKey)) {
+        timelineDataMap.set(timeKey, {
+          time: timeLabel,
+          flows: 0,
+          tor: 0
+        })
+      }
+      const entry = timelineDataMap.get(timeKey)
+      entry.flows += 1
+      if (f.is_tor) entry.tor += 1
+    })
+  
+  const timelineData = Array.from(timelineDataMap.values()).sort((a, b) => 
+    new Date(a.time) - new Date(b.time)
+  )
+
+  return (
+    <div className="flow-viewer">
+      <div className="container">
+        <h1>Flow Viewer</h1>
+
+        <div className="card">
+          <div className="filters">
+            <label>
+              <input
+                type="checkbox"
+                checked={torOnly}
+                onChange={(e) => {
+                  setTorOnly(e.target.checked)
+                  setPage(0)
+                }}
+              />
+              Show Tor flows only
+            </label>
+            <button className="btn btn-primary" onClick={fetchFlows}>
+              Refresh
+            </button>
+          </div>
+
+          <div className="timeline-chart">
+            <h3>Flow Timeline</h3>
+            <ResponsiveContainer width="100%" height={200}>
+              <LineChart data={timelineData}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="time" />
+                <YAxis />
+                <Tooltip />
+                <Legend />
+                <Line type="monotone" dataKey="flows" stroke="#3498db" name="All Flows" />
+                <Line type="monotone" dataKey="tor" stroke="#e74c3c" name="Tor Flows" />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="card">
+          <h2>Flows ({flows.length})</h2>
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Source IP</th>
+                <th>Dest IP</th>
+                <th>Source Port</th>
+                <th>Dest Port</th>
+                <th>Protocol</th>
+                <th>Start Time</th>
+                <th>Tor</th>
+                <th>Confidence</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {flows.map(flow => (
+                <tr
+                  key={flow.id}
+                  className={selectedFlow?.id === flow.id ? 'selected' : ''}
+                  onClick={() => setSelectedFlow(flow)}
+                >
+                  <td>{flow.src_ip}</td>
+                  <td>{flow.dst_ip}</td>
+                  <td>{flow.src_port}</td>
+                  <td>{flow.dst_port}</td>
+                  <td>{flow.protocol}</td>
+                  <td>{flow.start_time ? new Date(flow.start_time).toLocaleString() : 'N/A'}</td>
+                  <td>
+                    {flow.is_tor ? (
+                      <span className="badge badge-tor">Yes</span>
+                    ) : (
+                      <span className="badge">No</span>
+                    )}
+                  </td>
+                  <td>
+                    {flow.tor_confidence !== null && flow.tor_confidence !== undefined
+                      ? (flow.tor_confidence * 100).toFixed(1) + '%'
+                      : 'N/A'}
+                  </td>
+                  <td>
+                    <button
+                      className="btn btn-primary btn-sm"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        analyzeFlow(flow.id)
+                      }}
+                    >
+                      Analyze
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          <div className="pagination">
+            <button
+              className="btn"
+              disabled={page === 0}
+              onClick={() => setPage(p => Math.max(0, p - 1))}
+            >
+              Previous
+            </button>
+            <span>Page {page + 1}</span>
+            <button
+              className="btn"
+              disabled={flows.length < pageSize}
+              onClick={() => setPage(p => p + 1)}
+            >
+              Next
+            </button>
+          </div>
+        </div>
+
+        {selectedFlow && (
+          <div className="card">
+            <h2>Flow Details</h2>
+            <div className="flow-details">
+              <div className="detail-row">
+                <strong>Flow ID:</strong> {selectedFlow.id}
+              </div>
+              <div className="detail-row">
+                <strong>Source:</strong> {selectedFlow.src_ip}:{selectedFlow.src_port}
+              </div>
+              <div className="detail-row">
+                <strong>Destination:</strong> {selectedFlow.dst_ip}:{selectedFlow.dst_port}
+              </div>
+              <div className="detail-row">
+                <strong>Protocol:</strong> {selectedFlow.protocol}
+              </div>
+              <div className="detail-row">
+                <strong>Tor Detected:</strong> {selectedFlow.is_tor ? 'Yes' : 'No'}
+              </div>
+              {selectedFlow.tor_confidence !== null && (
+                <div className="detail-row">
+                  <strong>Tor Confidence:</strong> {(selectedFlow.tor_confidence * 100).toFixed(2)}%
+                </div>
+              )}
+            </div>
+
+            {analysisResult && (
+              <div className="flow-details" style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px solid #ddd' }}>
+                <h3>Analysis Results</h3>
+                <div className="detail-row">
+                  <strong>Exit Node:</strong> {analysisResult.exit_fingerprint ? analysisResult.exit_fingerprint.substring(0, 16) + '...' : 'N/A'}
+                </div>
+                <div className="detail-row">
+                  <strong>Guard Node:</strong> {analysisResult.guard_fingerprint ? analysisResult.guard_fingerprint.substring(0, 16) + '...' : 'N/A'}
+                </div>
+                <div className="detail-row">
+                  <strong>Middle Node:</strong> {analysisResult.middle_fingerprint ? analysisResult.middle_fingerprint.substring(0, 16) + '...' : 'N/A'}
+                </div>
+                <div className="detail-row">
+                  <strong>Path Confidence:</strong> {analysisResult.path_confidence !== null ? (analysisResult.path_confidence * 100).toFixed(1) + '%' : 'N/A'}
+                </div>
+                <div className="detail-row">
+                  <strong>Guard Confidence:</strong> {analysisResult.guard_confidence !== null ? (analysisResult.guard_confidence * 100).toFixed(1) + '%' : 'N/A'}
+                </div>
+                <div className="detail-row">
+                  <strong>Exit Match Score:</strong> {analysisResult.exit_match_score !== null ? analysisResult.exit_match_score.toFixed(3) : 'N/A'}
+                </div>
+                {analysisResult.device_attribution_confidence !== null && analysisResult.device_attribution_confidence !== undefined && (
+                  <>
+                    <div className="detail-row">
+                      <strong>Device Attribution Confidence:</strong> {(analysisResult.device_attribution_confidence * 100).toFixed(1)}%
+                    </div>
+                    {analysisResult.side_channel_correlation && analysisResult.side_channel_correlation.probable_same_device && (
+                      <div className="detail-row">
+                        <strong>Same Device Detected:</strong> <span className="badge badge-tor">Yes</span>
+                      </div>
+                    )}
+                    {analysisResult.side_channel_correlation && analysisResult.side_channel_correlation.observed_os_fingerprint && (
+                      <div className="detail-row">
+                        <strong>OS Fingerprint:</strong> {JSON.stringify(analysisResult.side_channel_correlation.observed_os_fingerprint, null, 2).substring(0, 100)}...
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {selectedFlow.is_tor && !analysisResult && (
+              <div style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px solid #ddd' }}>
+                <p style={{ color: '#666' }}>No analysis results yet. Click "Analyze" button to analyze this flow.</p>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default FlowViewer
+
+
