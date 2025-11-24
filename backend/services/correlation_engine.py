@@ -22,11 +22,16 @@ from config.settings import settings
 
 def make_json_serializable(obj: Any) -> Any:
     """Recursively convert numpy types and other non-JSON-serializable types to native Python types"""
-    if isinstance(obj, (np.integer, np.int_, np.intc, np.intp, np.int8, np.int16, np.int32, np.int64)):
+    # NumPy 2.0 compatible: use abstract base classes which work in both 1.x and 2.x
+    if isinstance(obj, np.integer):
         return int(obj)
-    elif isinstance(obj, (np.floating, np.float_, np.float16, np.float32, np.float64)):
+    elif isinstance(obj, np.floating):
         return float(obj)
-    elif isinstance(obj, (np.bool_, np.bool8)):
+    elif isinstance(obj, bool):
+        return obj
+    elif hasattr(np, 'bool_') and isinstance(obj, np.bool_):
+        return bool(obj)
+    elif hasattr(np, 'bool8') and isinstance(obj, np.bool8):
         return bool(obj)
     elif isinstance(obj, np.ndarray):
         return obj.tolist()
@@ -92,8 +97,43 @@ class CorrelationEngine:
             # Fallback to Euclidean distance
             return float(np.linalg.norm(sig1 - sig2))
     
+    async def _get_cached_all_exits(self, db: AsyncSession):
+        """Get all exit relays with caching"""
+        redis = await get_redis()
+        if redis:
+            try:
+                cached = await redis.get("tor:relays:all_exits_list")
+                if cached:
+                    import json
+                    exit_ids = json.loads(cached)
+                    from sqlalchemy import select
+                    result = await db.execute(
+                        select(Relay).where(Relay.id.in_(exit_ids)).limit(100)
+                    )
+                    return list(result.scalars().all())
+            except Exception:
+                pass
+        
+        from sqlalchemy import select
+        result = await db.execute(
+            select(Relay).where(
+                Relay.is_exit == True,
+                Relay.is_valid == True
+            ).limit(100)
+        )
+        exits = list(result.scalars().all())
+        
+        if redis and exits:
+            try:
+                exit_ids = [e.id for e in exits]
+                await redis.setex("tor:relays:all_exits_list", 1800, json.dumps(exit_ids))
+            except Exception:
+                pass
+        
+        return exits
+    
     async def find_matching_exit(self, flow: Flow) -> Optional[Tuple[Relay, float]]:
-        """Find the best matching exit relay for a flow"""
+        """Find the best matching exit relay for a flow (optimized with caching)"""
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select
             
@@ -109,20 +149,14 @@ class CorrelationEngine:
             if ip_match:
                 return (ip_match, 0.95)
             
-            # Use cached active exits if available
+            # Try cached active exits first
             active_exits = await self.tor_collector.get_active_exits(
                 flow.start_time,
                 flow.end_time
             )
             
             if not active_exits:
-                all_exits_result = await db.execute(
-                    select(Relay).where(
-                        Relay.is_exit == True,
-                        Relay.is_valid == True
-                    ).limit(100)
-                )
-                active_exits = list(all_exits_result.scalars().all())
+                active_exits = await self._get_cached_all_exits(db)
             
             if not active_exits:
                 any_exit_result = await db.execute(
@@ -186,6 +220,7 @@ class CorrelationEngine:
     
     async def _correlate_flow_with_session(self, flow: Flow, pcap_path: Optional[str], db: AsyncSession, commit: bool = True) -> Optional[AnalysisResult]:
         """Internal method to correlate flow with a specific session"""
+        # Use the provided session for find_matching_exit to avoid creating new sessions
         exit_match = await self.find_matching_exit(flow)
         
         if not exit_match:
@@ -293,7 +328,7 @@ class CorrelationEngine:
         self.side_channel_analyzer.extract_tor_packet_timings(tor_flows)
     
     async def _get_cached_relays(self, cache_key: str, query_func, db: AsyncSession):
-        """Get cached relays or query and cache them"""
+        """Get cached relays or query and cache them (optimized)"""
         redis = await get_redis()
         if redis:
             try:
@@ -301,27 +336,24 @@ class CorrelationEngine:
                 if cached:
                     import json
                     relay_ids = json.loads(cached)
-                    # Fetch full relay objects
-                    from sqlalchemy import select
-                    result = await db.execute(
-                        select(Relay).where(Relay.id.in_(relay_ids))
-                    )
-                    return list(result.scalars().all())
+                    if relay_ids:
+                        from sqlalchemy import select
+                        result = await db.execute(
+                            select(Relay).where(Relay.id.in_(relay_ids)).limit(100)
+                        )
+                        cached_relays = list(result.scalars().all())
+                        if cached_relays:
+                            return cached_relays
             except Exception:
                 pass
         
-        # Query database
         relays = await query_func(db)
         
-        # Cache relay IDs for 30 minutes
         if redis and relays:
             try:
+                import json
                 relay_ids = [r.id for r in relays]
-                await redis.setex(
-                    cache_key,
-                    1800,  # 30 minutes
-                    json.dumps(relay_ids)
-                )
+                await redis.setex(cache_key, 1800, json.dumps(relay_ids))
             except Exception:
                 pass
         

@@ -50,6 +50,63 @@ async def lifespan(app: FastAPI):
     await collector.collect_all(force=True)
     print("Initial Tor data collection complete.")
     
+    # Warm up caches for common queries
+    print("Warming up caches...")
+    try:
+        from database.connection import AsyncSessionLocal, get_redis
+        from sqlalchemy import select
+        from database.models import Relay
+        import json
+        
+        redis = await get_redis()
+        async with AsyncSessionLocal() as db:
+            # Cache all exits
+            exits_result = await db.execute(
+                select(Relay).where(
+                    Relay.is_exit == True,
+                    Relay.is_valid == True
+                ).limit(100)
+            )
+            exits = list(exits_result.scalars().all())
+            if exits and redis:
+                exit_ids = [e.id for e in exits]
+                exit_data = [{
+                    'id': e.id,
+                    'first_seen': e.first_seen.isoformat() if e.first_seen else None,
+                    'last_seen': e.last_seen.isoformat() if e.last_seen else None
+                } for e in exits]
+                await redis.setex("tor:relays:all_exits_list", 1800, json.dumps(exit_ids))
+                await redis.setex("tor:relays:all_exits", 1800, json.dumps(exit_data))
+            
+            # Cache guards
+            guards_result = await db.execute(
+                select(Relay).where(
+                    Relay.is_guard == True,
+                    Relay.is_valid == True
+                ).limit(100)
+            )
+            guards = list(guards_result.scalars().all())
+            if guards and redis:
+                guard_ids = [g.id for g in guards]
+                await redis.setex("tor:relays:guards", 1800, json.dumps(guard_ids))
+                await redis.setex("tor:relays:guards_full", 1800, json.dumps(guard_ids))
+            
+            # Cache middles
+            middles_result = await db.execute(
+                select(Relay).where(
+                    Relay.is_middle == True,
+                    Relay.is_valid == True
+                ).limit(100)
+            )
+            middles = list(middles_result.scalars().all())
+            if middles and redis:
+                middle_ids = [m.id for m in middles]
+                await redis.setex("tor:relays:middles", 1800, json.dumps(middle_ids))
+        
+        print("Cache warm-up complete.")
+    except Exception as e:
+        print(f"Cache warm-up failed (non-critical): {e}")
+    
     yield
     
     # Shutdown

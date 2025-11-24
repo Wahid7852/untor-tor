@@ -405,7 +405,49 @@ class TorCollector:
         return stored_count
     
     async def get_active_exits(self, start_time: datetime, end_time: datetime) -> List[Relay]:
-        """Get exit relays active during time window"""
+        """Get exit relays active during time window (with caching)"""
+        redis = await self._get_redis()
+        
+        # Try cached all-exits list first (much faster)
+        if redis:
+            try:
+                cached_list = await redis.get("tor:relays:all_exits_list")
+                if cached_list:
+                    exit_ids = json.loads(cached_list)
+                    if exit_ids:
+                        # For time filtering, use cached metadata if available
+                        cached_meta = await redis.get("tor:relays:all_exits")
+                        if cached_meta:
+                            relay_data = json.loads(cached_meta)
+                            # Filter by time window in memory
+                            filtered_ids = []
+                            for r_data in relay_data:
+                                if r_data['id'] in exit_ids:
+                                    first_seen = datetime.fromisoformat(r_data['first_seen']) if r_data.get('first_seen') else None
+                                    last_seen = datetime.fromisoformat(r_data['last_seen']) if r_data.get('last_seen') else None
+                                    if first_seen and last_seen:
+                                        if last_seen >= start_time and first_seen <= end_time:
+                                            filtered_ids.append(r_data['id'])
+                            
+                            if filtered_ids:
+                                async with AsyncSessionLocal() as db:
+                                    from sqlalchemy import select
+                                    result = await db.execute(
+                                        select(Relay).where(Relay.id.in_(filtered_ids)).limit(100)
+                                    )
+                                    return list(result.scalars().all())
+                        else:
+                            # No metadata, just return all cached exits (time filtering skipped for speed)
+                            async with AsyncSessionLocal() as db:
+                                from sqlalchemy import select
+                                result = await db.execute(
+                                    select(Relay).where(Relay.id.in_(exit_ids)).limit(100)
+                                )
+                                return list(result.scalars().all())
+            except Exception:
+                pass
+        
+        # Fallback to database query (only if cache miss)
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select, and_
             
@@ -417,12 +459,44 @@ class TorCollector:
                         Relay.last_seen >= start_time,
                         Relay.first_seen <= end_time
                     )
-                )
+                ).limit(100)
             )
-            return list(result.scalars().all())
+            exits = list(result.scalars().all())
+            
+            # Update cache for future use
+            if redis and exits:
+                try:
+                    exit_ids = [r.id for r in exits]
+                    exit_data = [{
+                        'id': r.id,
+                        'first_seen': r.first_seen.isoformat() if r.first_seen else None,
+                        'last_seen': r.last_seen.isoformat() if r.last_seen else None
+                    } for r in exits]
+                    await redis.setex("tor:relays:all_exits_list", 1800, json.dumps(exit_ids))
+                    await redis.setex("tor:relays:all_exits", 1800, json.dumps(exit_data))
+                except Exception:
+                    pass
+            
+            return exits
     
     async def get_guards(self) -> List[Relay]:
-        """Get all guard relays"""
+        """Get all guard relays (with caching)"""
+        redis = await self._get_redis()
+        if redis:
+            try:
+                cached = await redis.get("tor:relays:guards_full")
+                if cached:
+                    import json
+                    guard_ids = json.loads(cached)
+                    async with AsyncSessionLocal() as db:
+                        from sqlalchemy import select
+                        result = await db.execute(
+                            select(Relay).where(Relay.id.in_(guard_ids))
+                        )
+                        return list(result.scalars().all())
+            except Exception:
+                pass
+        
         async with AsyncSessionLocal() as db:
             from sqlalchemy import select
             
@@ -430,9 +504,19 @@ class TorCollector:
                 select(Relay).where(
                     Relay.is_guard == True,
                     Relay.is_valid == True
-                )
+                ).limit(1000)
             )
-            return list(result.scalars().all())
+            guards = list(result.scalars().all())
+            
+            # Cache guard IDs
+            if redis and guards:
+                try:
+                    guard_ids = [g.id for g in guards]
+                    await redis.setex("tor:relays:guards_full", 1800, json.dumps(guard_ids))
+                except Exception:
+                    pass
+            
+            return guards
     
     async def cache_consensus(self):
         """Cache consensus data in Redis"""
