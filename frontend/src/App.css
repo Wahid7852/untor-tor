@@ -9,16 +9,16 @@
 }
 
 .card {
-  background: white;
+  background: var(--card-bg);
   border-radius: 8px;
   padding: 20px;
   margin-bottom: 20px;
-  box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+  box-shadow: 0 2px 4px rgba(0,0,0,0.15);
 }
 
 .card h2 {
   margin-bottom: 15px;
-  color: #2c3e50;
+  color: var(--heading);
 }
 
 .btn {
@@ -31,30 +31,30 @@
 }
 
 .btn-primary {
-  background-color: #3498db;
-  color: white;
+  background-color: var(--primary);
+  color: var(--text-on-accent);
 }
 
 .btn-primary:hover {
-  background-color: #2980b9;
+  filter: brightness(0.9);
 }
 
 .btn-success {
-  background-color: #27ae60;
-  color: white;
+  background-color: var(--success);
+  color: var(--text-on-accent);
 }
 
 .btn-success:hover {
-  background-color: #229954;
+  filter: brightness(0.9);
 }
 
 .btn-danger {
-  background-color: #e74c3c;
-  color: white;
+  background-color: var(--danger);
+  color: var(--text-on-accent);
 }
 
 .btn-danger:hover {
-  background-color: #c0392b;
+  filter: brightness(0.9);
 }
 
 .table {
@@ -67,17 +67,17 @@
 .table td {
   padding: 12px;
   text-align: left;
-  border-bottom: 1px solid #ddd;
+  border-bottom: 1px solid var(--border-color);
 }
 
 .table th {
-  background-color: #f8f9fa;
+  background-color: var(--card-subtle);
   font-weight: 600;
-  color: #2c3e50;
+  color: var(--heading);
 }
 
 .table tr:hover {
-  background-color: #f5f5f5;
+  background-color: var(--card-subtle);
 }
 
 .input-group {
@@ -88,14 +88,14 @@
   display: block;
   margin-bottom: 5px;
   font-weight: 500;
-  color: #2c3e50;
+  color: var(--heading);
 }
 
 .input-group input,
 .input-group select {
   width: 100%;
   padding: 10px;
-  border: 1px solid #ddd;
+  border: 1px solid var(--border-color);
   border-radius: 4px;
   font-size: 14px;
 }
@@ -103,20 +103,33 @@
 .loading {
   text-align: center;
   padding: 40px;
-  color: #7f8c8d;
+  color: var(--text);
+}
+
+.spinner {
+  width: 24px;
+  height: 24px;
+  border: 3px solid var(--border-color);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }
 
 .error {
-  background-color: #fee;
-  color: #c33;
+  background-color: rgba(239, 68, 68, 0.12);
+  color: var(--danger);
   padding: 15px;
   border-radius: 4px;
   margin-bottom: 20px;
 }
 
 .success {
-  background-color: #efe;
-  color: #3c3;
+  background-color: rgba(34, 197, 94, 0.12);
+  color: var(--success);
   padding: 15px;
   border-radius: 4px;
   margin-bottom: 20px;
