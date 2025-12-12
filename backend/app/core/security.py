@@ -19,31 +19,29 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
+def verify_password(plain_password: bytes | str, hashed_password: bytes | str) -> bool:
     """Verify a password against a hash"""
     try:
-        # Handle both bytes and string formats
-        if isinstance(hashed_password, str):
-            hashed_password = hashed_password.encode('utf-8')
-        if isinstance(plain_password, str):
-            plain_password = plain_password.encode('utf-8')
-        return bcrypt.checkpw(plain_password, hashed_password)
+        hashed_bytes: bytes = (
+            hashed_password.encode('utf-8') if isinstance(hashed_password, str) else hashed_password
+        )
+        plain_bytes: bytes = (
+            plain_password.encode('utf-8') if isinstance(plain_password, str) else plain_password
+        )
+        return bcrypt.checkpw(plain_bytes, hashed_bytes)
     except Exception:
         return False
 
 
 def get_password_hash(password: str) -> str:
     """Hash a password using bcrypt"""
-    # Truncate password to 72 bytes (bcrypt limit) if necessary
-    if isinstance(password, str):
-        password_bytes = password.encode('utf-8')
-        if len(password_bytes) > 72:
-            password_bytes = password_bytes[:72]
-        password = password_bytes
+    password_bytes = password.encode('utf-8')
+    if len(password_bytes) > 72:
+        password_bytes = password_bytes[:72]
     
     # Generate salt and hash
     salt = bcrypt.gensalt()
-    hashed = bcrypt.hashpw(password, salt)
+    hashed = bcrypt.hashpw(password_bytes, salt)
     return hashed.decode('utf-8')
 
 
