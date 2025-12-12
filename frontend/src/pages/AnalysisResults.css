@@ -16,23 +16,23 @@
 }
 
 .path-node.guard {
-  background-color: #e3f2fd;
-  border: 2px solid #3498db;
+  background-color: var(--row-selected-bg);
+  border: 2px solid var(--primary);
 }
 
 .path-node.middle {
-  background-color: #e8f5e9;
-  border: 2px solid #27ae60;
+  background-color: rgba(34, 197, 94, 0.12);
+  border: 2px solid var(--success);
 }
 
 .path-node.exit {
-  background-color: #ffebee;
-  border: 2px solid #e74c3c;
+  background-color: rgba(239, 68, 68, 0.12);
+  border: 2px solid var(--accent);
 }
 
 .path-node h3 {
   margin-bottom: 15px;
-  color: #2c3e50;
+  color: var(--heading);
 }
 
 .path-node p {
@@ -42,14 +42,14 @@
 
 .path-arrow {
   font-size: 36px;
-  color: #7f8c8d;
+  color: var(--text);
   font-weight: bold;
 }
 
 .path-confidence {
   margin-top: 20px;
   padding: 15px;
-  background-color: #f8f9fa;
+  background-color: var(--card-subtle);
   border-radius: 4px;
   text-align: center;
 }
@@ -57,5 +57,55 @@
 .path-confidence p {
   margin: 0;
   font-size: 18px;
+}
+
+/* Immersive path (pseudo-3D) */
+.immersive-path {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 24px;
+  perspective: 900px;
+  margin: 10px 0 24px;
+}
+.node-3d {
+  flex: 1;
+  min-width: 220px;
+  background: linear-gradient(180deg, var(--card-bg), var(--card-subtle));
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: 0 12px 24px rgba(0,0,0,0.15);
+  transform: rotateY(-6deg) translateZ(20px);
+  transition: transform 0.3s ease, box-shadow 0.3s ease;
+}
+.node-3d .node-title {
+  padding: 10px 14px;
+  font-weight: 700;
+  color: var(--heading);
+  border-bottom: 1px solid var(--border-color);
+}
+.node-3d .node-body {
+  padding: 14px;
+  font-size: 14px;
+}
+.node-3d.guard { border-left: 4px solid var(--primary); }
+.node-3d.middle { border-left: 4px solid var(--success); }
+.node-3d.exit { border-left: 4px solid var(--accent); }
+.node-3d:hover {
+  transform: rotateY(0deg) translateZ(30px);
+  box-shadow: 0 16px 32px rgba(0,0,0,0.25);
+}
+.path-3d-connector {
+  width: 60px;
+  align-self: center;
+  height: 4px;
+  background: linear-gradient(90deg, var(--primary), var(--success), var(--accent));
+  border-radius: 4px;
+  filter: drop-shadow(0 2px 4px rgba(0,0,0,0.2));
+  animation: pulse 2s ease-in-out infinite;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
 }
 

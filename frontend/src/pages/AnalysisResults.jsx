@@ -174,6 +174,46 @@ function AnalysisResults() {
         {selectedResult && (
           <div className="card">
             <h2>Reconstructed Path</h2>
+            <div className="immersive-path">
+              <div className="node-3d guard">
+                <div className="node-title">Guard</div>
+                <div className="node-body">
+                  {selectedResult.path.guard ? (
+                    <>
+                      <div><strong>ID:</strong> {selectedResult.path.guard.id}</div>
+                      <div><strong>IP:</strong> {selectedResult.path.guard.ip_address}</div>
+                      <div><strong>Country:</strong> {selectedResult.path.guard.country || 'Unknown'}</div>
+                    </>
+                  ) : <div>Not identified</div>}
+                </div>
+              </div>
+              <div className="path-3d-connector" />
+              <div className="node-3d middle">
+                <div className="node-title">Middle</div>
+                <div className="node-body">
+                  {selectedResult.path.middle ? (
+                    <>
+                      <div><strong>ID:</strong> {selectedResult.path.middle.id}</div>
+                      <div><strong>IP:</strong> {selectedResult.path.middle.ip_address}</div>
+                      <div><strong>Country:</strong> {selectedResult.path.middle.country || 'Unknown'}</div>
+                    </>
+                  ) : <div>Not identified</div>}
+                </div>
+              </div>
+              <div className="path-3d-connector" />
+              <div className="node-3d exit">
+                <div className="node-title">Exit</div>
+                <div className="node-body">
+                  {selectedResult.path.exit ? (
+                    <>
+                      <div><strong>ID:</strong> {selectedResult.path.exit.id}</div>
+                      <div><strong>IP:</strong> {selectedResult.path.exit.ip_address}</div>
+                      <div><strong>Country:</strong> {selectedResult.path.exit.country || 'Unknown'}</div>
+                    </>
+                  ) : <div>Not identified</div>}
+                </div>
+              </div>
+            </div>
             <div className="path-visualization">
               <div className="path-node guard">
                 <h3>Guard Node</h3>
