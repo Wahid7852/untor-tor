@@ -534,7 +534,7 @@ function Dashboard() {
           <h2>Quick Actions</h2>
           <div className="actions-grid">
             <button
-              className="btn btn-primary"
+              className="btn btn-primary btn-stable"
               onClick={async (e) => {
                 const button = e.target
                 const originalText = button.textContent
