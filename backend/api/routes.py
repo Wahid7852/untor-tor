@@ -638,6 +638,7 @@ async def get_analysis_results(
                 "exit_match_score": r.exit_match_score,
                 "path_confidence": r.path_confidence,
                 "guard_confidence": r.guard_confidence,
+                "path_reasoning": r.path_reasoning,
                 "device_attribution_confidence": r.device_attribution_confidence,
                 "side_channel_correlation": r.side_channel_correlation,
                 "timestamp": r.analysis_timestamp.isoformat() if r.analysis_timestamp else None
@@ -678,9 +679,13 @@ async def reconstruct_path(
 ):
     """Reconstruct guard->middle->exit path for a flow"""
     # Get analysis result
-    result = await db.execute(
-        select(AnalysisResult).where(AnalysisResult.flow_id == flow_id)
+    query = (
+        select(AnalysisResult)
+        .where(AnalysisResult.flow_id == flow_id)
+        .order_by(AnalysisResult.analysis_timestamp.desc())
+        .limit(1)
     )
+    result = await db.execute(query)
     analysis = result.scalar_one_or_none()
     
     if not analysis:
@@ -701,6 +706,51 @@ async def reconstruct_path(
                     "bandwidth": relay.bandwidth
                 }
     
+    # Build reasoning (recompute if missing)
+    reasoning = analysis.path_reasoning or {}
+    try:
+        if not reasoning or 'confidence_breakdown' not in reasoning:
+            exit_similarity = float(analysis.exit_match_score or analysis.timing_correlation or 0.0)
+            guard_conf = float(analysis.guard_confidence or 0.0)
+            device_conf = float(analysis.device_attribution_confidence) if analysis.device_attribution_confidence is not None else None
+            base_blend = 0.85 if device_conf is not None else 1.0
+            device_blend = 0.15 if device_conf is not None else 0.0
+            low_reasons = []
+            if exit_similarity < 0.4:
+                low_reasons.append('weak exit timing similarity')
+            if guard_conf < 0.5:
+                low_reasons.append('low guard confidence')
+            # Flow-derived reasons
+            flow_result = await db.execute(select(Flow).where(Flow.id == analysis.flow_id))
+            flow = flow_result.scalar_one_or_none()
+            if flow:
+                if (flow.packet_count or 0) < 100:
+                    low_reasons.append('limited packet count')
+                if (flow.burst_count or 0) < 2:
+                    low_reasons.append('insufficient burst activity')
+            if device_conf is None:
+                low_reasons.append('no side-channel evidence')
+            elif device_conf < 0.5:
+                low_reasons.append('weak side-channel corroboration')
+            reasoning = {
+                'exit_selection': 'IP address match' if exit_similarity >= 0.9 else ('Fallback selection' if exit_similarity <= 0.25 else 'DTW timing correlation'),
+                'confidence_breakdown': {
+                    'exit_similarity': exit_similarity,
+                    'guard_confidence': guard_conf,
+                    'device_attribution_confidence': device_conf if device_conf is not None else None,
+                    'weights': {
+                        'exit': 0.7,
+                        'guard': 0.3,
+                        'base_blend': base_blend,
+                        'device_blend': device_blend
+                    },
+                    'final_confidence': analysis.path_confidence
+                },
+                'low_confidence_reasons': low_reasons
+            }
+    except Exception:
+        pass
+    
     return {
         "flow_id": flow_id,
         "path": {
@@ -709,7 +759,7 @@ async def reconstruct_path(
             "exit": relays.get(analysis.exit_fingerprint) if analysis.exit_fingerprint else None
         },
         "confidence": analysis.path_confidence,
-        "reasoning": analysis.path_reasoning
+        "reasoning": reasoning
     }
 
 
