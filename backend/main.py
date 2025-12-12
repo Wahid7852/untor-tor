@@ -13,6 +13,7 @@ from workers.tor_refresh_worker import start_tor_refresh_worker
 from app.core.audit_middleware import AuditMiddleware
 from app.api.v1.endpoints import auth, sessions
 from api.routes import router
+import logging
 
 
 @asynccontextmanager
@@ -44,68 +45,56 @@ async def lifespan(app: FastAPI):
     # Start background workers for periodic refreshes (optional - uncomment if needed)
     # asyncio.create_task(start_tor_refresh_worker())
     
-    # Initial Tor data collection on startup (force refresh for fresh data)
-    print("Starting initial Tor data collection on startup...")
-    collector = TorCollector()
-    await collector.collect_all(force=True)
-    print("Initial Tor data collection complete.")
-    
-    # Warm up caches for common queries
-    print("Warming up caches...")
-    try:
-        from database.connection import AsyncSessionLocal, get_redis
-        from sqlalchemy import select
-        from database.models import Relay
-        import json
-        
-        redis = await get_redis()
-        async with AsyncSessionLocal() as db:
-            # Cache all exits
-            exits_result = await db.execute(
-                select(Relay).where(
-                    Relay.is_exit == True,
-                    Relay.is_valid == True
-                ).limit(100)
-            )
-            exits = list(exits_result.scalars().all())
-            if exits and redis:
-                exit_ids = [e.id for e in exits]
-                exit_data = [{
-                    'id': e.id,
-                    'first_seen': e.first_seen.isoformat() if e.first_seen else None,
-                    'last_seen': e.last_seen.isoformat() if e.last_seen else None
-                } for e in exits]
-                await redis.setex("tor:relays:all_exits_list", 1800, json.dumps(exit_ids))
-                await redis.setex("tor:relays:all_exits", 1800, json.dumps(exit_data))
-            
-            # Cache guards
-            guards_result = await db.execute(
-                select(Relay).where(
-                    Relay.is_guard == True,
-                    Relay.is_valid == True
-                ).limit(100)
-            )
-            guards = list(guards_result.scalars().all())
-            if guards and redis:
-                guard_ids = [g.id for g in guards]
-                await redis.setex("tor:relays:guards", 1800, json.dumps(guard_ids))
-                await redis.setex("tor:relays:guards_full", 1800, json.dumps(guard_ids))
-            
-            # Cache middles
-            middles_result = await db.execute(
-                select(Relay).where(
-                    Relay.is_middle == True,
-                    Relay.is_valid == True
-                ).limit(100)
-            )
-            middles = list(middles_result.scalars().all())
-            if middles and redis:
-                middle_ids = [m.id for m in middles]
-                await redis.setex("tor:relays:middles", 1800, json.dumps(middle_ids))
-        
-        print("Cache warm-up complete.")
-    except Exception as e:
-        print(f"Cache warm-up failed (non-critical): {e}")
+    async def initial_refresh_and_warmup():
+        collector = TorCollector()
+        await collector.collect_all()
+        try:
+            from database.connection import AsyncSessionLocal, get_redis
+            from sqlalchemy import select
+            from database.models import Relay
+            import json
+            redis = await get_redis()
+            async with AsyncSessionLocal() as db:
+                exits_result = await db.execute(
+                    select(Relay).where(
+                        Relay.is_exit == True,
+                        Relay.is_valid == True
+                    ).limit(100)
+                )
+                exits = list(exits_result.scalars().all())
+                if exits and redis:
+                    exit_ids = [e.id for e in exits]
+                    exit_data = [{
+                        'id': e.id,
+                        'first_seen': e.first_seen.isoformat() if e.first_seen else None,
+                        'last_seen': e.last_seen.isoformat() if e.last_seen else None
+                    } for e in exits]
+                    await redis.setex("tor:relays:all_exits_list", 1800, json.dumps(exit_ids))
+                    await redis.setex("tor:relays:all_exits", 1800, json.dumps(exit_data))
+                guards_result = await db.execute(
+                    select(Relay).where(
+                        Relay.is_guard == True,
+                        Relay.is_valid == True
+                    ).limit(100)
+                )
+                guards = list(guards_result.scalars().all())
+                if guards and redis:
+                    guard_ids = [g.id for g in guards]
+                    await redis.setex("tor:relays:guards", 1800, json.dumps(guard_ids))
+                    await redis.setex("tor:relays:guards_full", 1800, json.dumps(guard_ids))
+                middles_result = await db.execute(
+                    select(Relay).where(
+                        Relay.is_middle == True,
+                        Relay.is_valid == True
+                    ).limit(100)
+                )
+                middles = list(middles_result.scalars().all())
+                if middles and redis:
+                    middle_ids = [m.id for m in middles]
+                    await redis.setex("tor:relays:middles", 1800, json.dumps(middle_ids))
+        except Exception:
+            pass
+    asyncio.create_task(initial_refresh_and_warmup())
     
     yield
     
@@ -119,6 +108,12 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+# Reduce logger verbosity
+logging.getLogger("uvicorn").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+logging.getLogger("sqlalchemy").setLevel(logging.WARNING)
+logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
 
 # CORS middleware
 app.add_middleware(

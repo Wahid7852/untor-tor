@@ -1,49 +1,100 @@
-"""
-Database connection management
-"""
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
 from config.settings import settings
-import asyncpg
 import redis.asyncio as redis
 import asyncio
+from urllib.parse import urlparse
+import os
+from pathlib import Path
+from sqlalchemy import text
 
-# SQLAlchemy setup
-engine = create_async_engine(
-    settings.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://"),
-    echo=settings.DEBUG,
-    future=True,
-    pool_pre_ping=True,  # Verify connections before using
-    pool_size=10,
-    max_overflow=20,
-    connect_args={
-        "command_timeout": 300,  # 5 minutes for long operations
-        "server_settings": {
-            "statement_timeout": "300000"  # 5 minutes in milliseconds
-        }
-    }
-)
-
-AsyncSessionLocal = async_sessionmaker(
-    engine,
-    class_=AsyncSession,
-    expire_on_commit=False
-)
-
+engine = None
+AsyncSessionLocal = None
 Base = declarative_base()
-
-# Redis connection
-redis_client: redis.Redis = None
+from typing import Optional
+redis_client: Optional[redis.Redis] = None
 
 
 async def init_db():
-    """Initialize database connections"""
-    global redis_client
+    global redis_client, engine, AsyncSessionLocal
     
-    # Create tables
+    db_url = settings.DATABASE_URL.strip() if settings.DATABASE_URL else ""
+    parsed = urlparse(db_url)
+    if parsed.scheme.startswith("postgres"):
+        pg_url = db_url.replace("postgresql://", "postgresql+asyncpg://")
+        engine = create_async_engine(
+            pg_url,
+            echo=settings.DEBUG,
+            future=True,
+            pool_pre_ping=True,
+            pool_size=10,
+            max_overflow=20,
+            connect_args={
+                "command_timeout": 300,
+                "server_settings": {"statement_timeout": "300000"}
+            }
+        )
+    elif parsed.scheme.startswith("sqlite") or not db_url:
+        if not db_url:
+            # Use absolute path for Windows compatibility
+            db_file = Path("tor_analysis.db").absolute()
+            # Ensure parent directory exists
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+            db_url = f"sqlite+aiosqlite:///{db_file}"
+        else:
+            # If relative path provided, convert to absolute
+            if ":///" in db_url:
+                # Extract path from sqlite:///path format
+                path_part = db_url.split(":///", 1)[1]
+                if not os.path.isabs(path_part):
+                    db_file = Path(path_part).absolute()
+                    db_file.parent.mkdir(parents=True, exist_ok=True)
+                    db_url = f"sqlite+aiosqlite:///{db_file}"
+        engine = create_async_engine(
+            db_url,
+            echo=settings.DEBUG,
+            future=True,
+            connect_args={"timeout": 30}
+        )
+    else:
+        engine = create_async_engine(
+            db_url,
+            echo=settings.DEBUG,
+            future=True
+        )
+    AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     from database.models import Flow, Relay, AnalysisResult, GuardEstimate
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    try:
+        async with engine.begin() as conn:
+            # Enable WAL mode and reasonable sync for SQLite
+            if (urlparse(db_url).scheme.startswith("sqlite")):
+                try:
+                    await conn.execute(text("PRAGMA journal_mode=WAL"))
+                    await conn.execute(text("PRAGMA synchronous=NORMAL"))
+                    await conn.execute(text("PRAGMA foreign_keys=ON"))
+                except Exception:
+                    pass
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception:
+        # Fallback to SQLite with absolute path
+        db_file = Path("tor_analysis.db").absolute()
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        db_url = f"sqlite+aiosqlite:///{db_file}"
+        engine = create_async_engine(
+            db_url,
+            echo=settings.DEBUG,
+            future=True,
+            connect_args={"timeout": 30}
+        )
+        AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with engine.begin() as conn:
+            try:
+                await conn.execute(text("PRAGMA journal_mode=WAL"))
+                await conn.execute(text("PRAGMA synchronous=NORMAL"))
+                await conn.execute(text("PRAGMA foreign_keys=ON"))
+            except Exception:
+                pass
+            await conn.run_sync(Base.metadata.create_all)
     
     # Initialize Redis (optional - system works without it)
     redis_client = None
@@ -98,9 +149,9 @@ async def init_db():
 
 
 async def close_db():
-    """Close database connections"""
-    global redis_client
-    await engine.dispose()
+    global redis_client, engine
+    if engine:
+        await engine.dispose()
     if redis_client:
         try:
             await redis_client.close()
@@ -111,6 +162,8 @@ async def close_db():
 
 async def get_db():
     """Dependency for getting database session"""
+    if AsyncSessionLocal is None:
+        raise RuntimeError("Database not initialized. Please wait for the application to start.")
     async with AsyncSessionLocal() as session:
         try:
             yield session

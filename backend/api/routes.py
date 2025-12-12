@@ -39,7 +39,7 @@ async def upload_pcap(
     db: AsyncSession = Depends(get_db)
 ):
     """Upload and process PCAP file"""
-    if not file.filename.endswith(('.pcap', '.pcapng')):
+    if not file.filename or not file.filename.endswith(('.pcap', '.pcapng')):
         raise HTTPException(status_code=400, detail="File must be a PCAP file")
     
     if hasattr(file, 'size') and file.size:
@@ -265,13 +265,16 @@ async def analyze_flow(
     if pcap_path and os.path.exists(pcap_path):
         correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict)
     
-    analysis_result = await correlation_engine.correlate_flow(
-        flow, 
-        pcap_path=pcap_path if pcap_path and os.path.exists(pcap_path) else None,
-        all_flows=all_tor_flows,
-        db=db
-    )
-    
+    try:
+        analysis_result = await correlation_engine.correlate_flow(
+            flow, 
+            pcap_path=pcap_path if pcap_path and os.path.exists(pcap_path) else None,
+            all_flows=all_tor_flows,
+            db=db
+        )
+    except Exception as e:
+        return {"message": f"Analysis failed: {str(e)}", "flow_id": flow_id, "success": False}
+        
     if not analysis_result:
         return {"message": "No matching exit node found", "flow_id": flow_id, "success": False}
     
@@ -286,7 +289,8 @@ async def analyze_flow(
     await guard_estimator.update_guard_estimate(
         flow,
         exit_relay,
-        analysis_result.exit_match_score or 0.5
+        analysis_result.exit_match_score or 0.5,
+        db
     )
     
     await db.commit()
@@ -522,21 +526,73 @@ async def get_relay_map(
             "total": 0
         }
     
+    id_set = {r.id for r in relays}
+    try:
+        ge_result = await db.execute(select(GuardEstimate))
+        guard_estimates = list(ge_result.scalars().all())
+    except Exception:
+        guard_estimates = []
+    guard_conf = {}
+    for ge in guard_estimates:
+        val = ge.confidence if ge.confidence is not None else ge.posterior_probability
+        if val is not None:
+            guard_conf[ge.guard_fingerprint] = float(val)
+    
+    nodes = []
+    for r in relays:
+        n_conf = guard_conf.get(r.id) if r.is_guard else (1.0 if r.is_valid else 0.6)
+        nodes.append({
+            "id": r.id,
+            "label": r.nickname or r.id[:8],
+            "ip": r.ip_address,
+            "type": "guard" if r.is_guard else ("exit" if r.is_exit else "middle"),
+            "bandwidth": r.bandwidth or 0,
+            "country": r.country or "Unknown",
+            "confidence": n_conf
+        })
+    
+    edges = []
+    seen = set()
+    import json
+    for r in relays:
+        if r.family:
+            try:
+                fam = json.loads(r.family)
+                if isinstance(fam, list):
+                    for fid in fam:
+                        if fid in id_set and r.id != fid:
+                            key = (r.id, fid, "family")
+                            if key not in seen:
+                                edges.append({"source": r.id, "target": fid, "type": "family", "confidence": 0.9})
+                                seen.add(key)
+            except Exception:
+                pass
+    
+    try:
+        ar_result = await db.execute(
+            select(AnalysisResult).order_by(AnalysisResult.analysis_timestamp.desc()).limit(1000)
+        )
+        analysis_list = list(ar_result.scalars().all())
+    except Exception:
+        analysis_list = []
+    for ar in analysis_list:
+        src = ar.guard_fingerprint
+        dst = ar.exit_fingerprint
+        if src and dst and src in id_set and dst in id_set:
+            key = (src, dst, "analysis")
+            if key not in seen:
+                c = ar.path_confidence if ar.path_confidence is not None else ar.exit_match_score
+                edges.append({
+                    "source": src,
+                    "target": dst,
+                    "type": "analysis",
+                    "confidence": float(c) if c is not None else 0.7
+                })
+                seen.add(key)
+    
     map_data = {
-        "nodes": [
-            {
-                "id": r.id,
-                "label": r.nickname or r.id[:8],
-                "ip": r.ip_address,
-                "type": "guard" if r.is_guard else ("exit" if r.is_exit else "middle"),
-                "bandwidth": r.bandwidth or 0,
-                "country": r.country or "Unknown",
-                "x": None,  # Would be computed by frontend
-                "y": None
-            }
-            for r in relays
-        ],
-        "edges": [],
+        "nodes": nodes,
+        "edges": edges,
         "total": len(relays)
     }
     
@@ -598,7 +654,7 @@ async def get_guard_estimates(
     db: AsyncSession = Depends(get_db)
 ):
     """Get top guard estimates"""
-    top_guards = await guard_estimator.get_top_guards(limit)
+    top_guards = await guard_estimator.get_top_guards(db, limit)
     
     return {
         "guards": [
@@ -854,9 +910,12 @@ async def get_network_interfaces():
         live_capture = get_live_capture()
         interfaces = live_capture.get_available_interfaces()
         
+        from utils.tor_detector import check_tor_running, check_tor_installed, check_tor_browser_running, get_tor_socks_port
+        
         tor_running, tor_message = check_tor_running()
         tor_browser_running = check_tor_browser_running()
         tor_port = get_tor_socks_port()
+        tor_installed, install_msg = check_tor_installed()
         
         return {
             "interfaces": interfaces,
@@ -864,7 +923,10 @@ async def get_network_interfaces():
             "tor_running": tor_running,
             "tor_message": tor_message,
             "tor_browser_running": tor_browser_running,
-            "tor_socks_port": tor_port
+            "tor_socks_port": tor_port,
+            "tor_installed": tor_installed,
+            "install_message": install_msg,
+            "recommendation": "Tor is not installed. Please install Tor Browser from https://www.torproject.org/download/" if not tor_installed else ("Tor is installed but not running. Start Tor Browser to generate traffic." if not tor_running else "Tor is running - you can start capturing")
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error getting interfaces: {str(e)}")
@@ -874,16 +936,45 @@ async def get_network_interfaces():
 async def get_tor_status():
     """Check if Tor is running on the system"""
     try:
+        from utils.tor_detector import check_tor_running, check_tor_installed, check_tor_browser_running, get_tor_socks_port
+        
         tor_running, tor_message = check_tor_running()
         tor_browser_running = check_tor_browser_running()
         tor_port = get_tor_socks_port()
+        tor_installed, install_msg = check_tor_installed()
+        
+        # If Tor is running, it must be installed (update installed status)
+        if tor_running and not tor_installed:
+            # If we detected Tor running but installation check failed, 
+            # it might be a portable installation or in a non-standard location
+            # Mark as installed since it's clearly working
+            tor_installed = True
+            install_msg = "Tor is running (detected via process/port)"
+        
+        # Generate helpful recommendation
+        if not tor_running:
+            if not tor_installed:
+                recommendation = (
+                    "Tor is not installed. "
+                    "Please install Tor Browser from https://www.torproject.org/download/ "
+                    "or install Tor service for your operating system."
+                )
+            else:
+                recommendation = (
+                    "Tor is installed but not running. "
+                    "Please start Tor Browser or Tor service to generate traffic for analysis."
+                )
+        else:
+            recommendation = "Tor is running - you can start capturing traffic"
         
         return {
             "tor_running": tor_running,
             "tor_message": tor_message,
             "tor_browser_running": tor_browser_running,
             "tor_socks_port": tor_port,
-            "recommendation": "Start Tor Browser or Tor service to generate traffic" if not tor_running else "Tor is running - you can start capturing"
+            "tor_installed": tor_installed,
+            "install_message": install_msg,
+            "recommendation": recommendation
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error checking Tor status: {str(e)}")
@@ -917,7 +1008,10 @@ async def auto_capture_and_analyze(
     try:
         # Check permissions
         from utils.capture_helper import check_capture_permissions, get_recommended_interface
-        has_permission, perm_message = check_capture_permissions()
+        try:
+            has_permission, perm_message = check_capture_permissions()
+        except AttributeError:
+            has_permission, perm_message = True, "Windows capture: ensure Npcap is installed and run as Administrator for best results"
         
         if not has_permission:
             raise HTTPException(
@@ -954,10 +1048,13 @@ async def auto_capture_and_analyze(
     except HTTPException:
         raise
     except PermissionError:
-        raise HTTPException(
-            status_code=403,
-            detail="Permission denied. Live capture requires root privileges or CAP_NET_RAW capability. Run with sudo or use a PCAP file instead."
-        )
+        import platform
+        os_name = platform.system()
+        if os_name == 'Windows':
+            msg = "Permission denied. On Windows, install Npcap and run the app with Administrator privileges, or upload a PCAP file instead."
+        else:
+            msg = "Permission denied. Live capture requires root privileges or CAP_NET_RAW capability. Run with sudo or upload a PCAP file instead."
+        raise HTTPException(status_code=403, detail=msg)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error starting capture: {str(e)}")
 
@@ -965,7 +1062,7 @@ async def auto_capture_and_analyze(
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time updates"""
-    from database.connection import AsyncSessionLocal
+    from database.connection import AsyncSessionLocal, get_redis
     await websocket.accept()
     
     try:
@@ -980,13 +1077,30 @@ async def websocket_endpoint(websocket: WebSocket):
                 tor_flow_count = await db.execute(
                     select(func.count(Flow.id)).where(Flow.is_tor_predicted == True)
                 )
-                
-                await websocket.send_json({
+                redis = await get_redis()
+                refresh_status = None
+                refresh_progress = None
+                if redis:
+                    try:
+                        refresh_status = await redis.get("tor:refresh:status")
+                        refresh_progress = await redis.get("tor:refresh:progress")
+                    except Exception:
+                        pass
+                payload = {
                     "type": "stats",
                     "total_flows": flow_count.scalar(),
                     "tor_flows": tor_flow_count.scalar(),
                     "timestamp": datetime.now().isoformat()
-                })
+                }
+                if refresh_status:
+                    payload["refresh_status"] = refresh_status
+                if refresh_progress:
+                    try:
+                        import json
+                        payload["refresh_progress"] = json.loads(refresh_progress)
+                    except Exception:
+                        payload["refresh_progress"] = {"raw": refresh_progress}
+                await websocket.send_json(payload)
     
     except WebSocketDisconnect:
         pass

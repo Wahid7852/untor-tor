@@ -37,7 +37,7 @@ class UserCreate(BaseModel):
     username: str
     email: EmailStr
     password: str
-    full_name: str = None
+    full_name: str | None = None
     role: str = "analyst"
 
 
@@ -45,7 +45,7 @@ class UserResponse(BaseModel):
     id: str
     username: str
     email: str
-    full_name: str = None
+    full_name: str | None = None
     role: str
     is_active: bool
 

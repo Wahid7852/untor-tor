@@ -6,8 +6,6 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from datetime import datetime
 from typing import Callable
 import json
-from database.connection import AsyncSessionLocal
-from database.models import AuditLog
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
@@ -34,21 +32,34 @@ class AuditMiddleware(BaseHTTPMiddleware):
         # Calculate duration
         duration = (datetime.utcnow() - start_time).total_seconds()
         
-        # Log to database
-        async with AsyncSessionLocal() as db:
-            audit_log = AuditLog(
-                user_id=user_id,
-                username=username,
-                endpoint=request.url.path,
-                method=request.method,
-                status_code=response.status_code,
-                ip_address=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent"),
-                duration=duration,
-                timestamp=start_time
-            )
-            db.add(audit_log)
-            await db.commit()
+        # Log to database (lazy import to ensure AsyncSessionLocal is initialized)
+        try:
+            from database.connection import AsyncSessionLocal
+            from database.models import AuditLog
+            
+            # Check if AsyncSessionLocal is initialized
+            if AsyncSessionLocal is None:
+                # Database not initialized yet, skip audit logging
+                return response
+            
+            async with AsyncSessionLocal() as db:
+                audit_log = AuditLog(
+                    user_id=user_id,
+                    username=username,
+                    endpoint=request.url.path,
+                    method=request.method,
+                    status_code=response.status_code,
+                    ip_address=request.client.host if request.client else None,
+                    user_agent=request.headers.get("user-agent"),
+                    duration=duration,
+                    timestamp=start_time
+                )
+                db.add(audit_log)
+                await db.commit()
+        except Exception as e:
+            # Silently fail audit logging to not break the request
+            # Log error in debug mode if needed
+            pass
         
         return response
 
