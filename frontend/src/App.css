@@ -27,7 +27,11 @@
   border-radius: 4px;
   cursor: pointer;
   font-size: 14px;
-  transition: background-color 0.3s;
+  transition: background-color 0.3s, transform 0.05s ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
 .btn-primary {
@@ -37,6 +41,16 @@
 
 .btn-primary:hover {
   filter: brightness(0.9);
+}
+
+.btn:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.btn-stable {
+  min-width: 110px;
 }
 
 .btn-success {
@@ -61,6 +75,7 @@
   width: 100%;
   border-collapse: collapse;
   margin-top: 15px;
+  table-layout: fixed;
 }
 
 .table th,
@@ -68,6 +83,9 @@
   padding: 12px;
   text-align: left;
   border-bottom: 1px solid var(--border-color);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .table th {
@@ -104,6 +122,11 @@
   text-align: center;
   padding: 40px;
   color: var(--text);
+}
+
+.table-container {
+  width: 100%;
+  overflow-x: auto;
 }
 
 .spinner {
