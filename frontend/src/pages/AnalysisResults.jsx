@@ -165,24 +165,24 @@ function AnalysisResults() {
                   </td>
                   <td>
                     {result.path_confidence !== null
-                      ? (result.path_confidence * 100).toFixed(1) + '%'
+                      ? (result.path_confidence * 100).toFixed(4) + '%'
                       : 'N/A'}
                   </td>
                   <td>
                     {result.guard_confidence !== null
-                      ? (result.guard_confidence * 100).toFixed(1) + '%'
+                      ? (result.guard_confidence * 100).toFixed(4) + '%'
                       : 'N/A'}
                   </td>
                   <td>
                     {result.exit_match_score !== null
-                      ? result.exit_match_score.toFixed(5)
+                      ? result.exit_match_score.toFixed(4)
                       : 'N/A'}
                   </td>
                   <td>
                     {result.device_attribution_confidence !== null && result.device_attribution_confidence !== undefined ? (
                       <div>
                         <span className={result.device_attribution_confidence > 0.6 ? 'badge badge-tor' : 'badge'}>
-                          {(result.device_attribution_confidence * 100).toFixed(1)}%
+                          {(result.device_attribution_confidence * 100).toFixed(4)}%
                         </span>
                         {result.side_channel_correlation && result.side_channel_correlation.probable_same_device && (
                           <span className="badge" style={{marginLeft: '5px', backgroundColor: '#e74c3c'}}>
@@ -256,17 +256,17 @@ function AnalysisResults() {
               </div>
             </div>
             <div className="path-confidence">
-              <p><strong>Overall Confidence:</strong> {(selectedResult.confidence * 100).toFixed(2)}%</p>
+              <p><strong>Overall Confidence:</strong> {(selectedResult.confidence * 100).toFixed(4)}%</p>
             </div>
             {selectedResult.reasoning && selectedResult.reasoning.confidence_breakdown && (
               <div className="path-confidence" style={{marginTop: '12px', textAlign: 'left'}}>
                 <div><strong>Confidence Breakdown</strong></div>
                 <div style={{marginTop: '8px'}}>
-                  <div>Exit similarity: {((selectedResult.reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(1)}%</div>
-                  <div>Guard confidence: {((selectedResult.reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(1)}%</div>
+                  <div>Exit similarity: {((selectedResult.reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(4)}%</div>
+                  <div>Guard confidence: {((selectedResult.reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(4)}%</div>
                   <div>
                     Device attribution: {selectedResult.reasoning.confidence_breakdown.device_attribution_confidence !== null && selectedResult.reasoning.confidence_breakdown.device_attribution_confidence !== undefined
-                      ? ((selectedResult.reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(1) + '%'
+                      ? ((selectedResult.reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(4) + '%'
                       : 'N/A'}
                   </div>
                   {selectedResult.reasoning.confidence_breakdown.weights && (

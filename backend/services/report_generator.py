@@ -125,7 +125,7 @@ class ReportGenerator:
             story.append(Paragraph(f"Exit Fingerprint: {result.exit_fingerprint or 'N/A'}", self.styles['Normal']))
             story.append(Paragraph(f"Guard Fingerprint: {result.guard_fingerprint or 'N/A'}", self.styles['Normal']))
             story.append(Paragraph(
-                f"Path Confidence: {result.path_confidence*100:.2f}%" if result.path_confidence is not None else "Path Confidence: N/A",
+                f"Path Confidence: {result.path_confidence*100:.4f}%" if result.path_confidence is not None else "Path Confidence: N/A",
                 self.styles['Normal']
             ))
             story.append(Paragraph(
@@ -136,7 +136,7 @@ class ReportGenerator:
             try:
                 from database.models import AnalysisResult as AR
                 if hasattr(result, 'guard_confidence') and result.guard_confidence is not None:
-                    story.append(Paragraph(f"Guard Confidence: {result.guard_confidence*100:.2f}%", self.styles['Normal']))
+                    story.append(Paragraph(f"Guard Confidence: {result.guard_confidence*100:.4f}%", self.styles['Normal']))
             except Exception:
                 pass
 
@@ -156,11 +156,11 @@ class ReportGenerator:
                         device_conf = cb.get('device_attribution_confidence')
                         weights = cb.get('weights', {})
                         if exit_sim is not None:
-                            story.append(Paragraph(f"- Exit similarity: {exit_sim*100:.2f}%", self.styles['Normal']))
+                            story.append(Paragraph(f"- Exit similarity: {exit_sim*100:.4f}%", self.styles['Normal']))
                         if guard_conf is not None:
-                            story.append(Paragraph(f"- Guard confidence: {guard_conf*100:.2f}%", self.styles['Normal']))
+                            story.append(Paragraph(f"- Guard confidence: {guard_conf*100:.4f}%", self.styles['Normal']))
                         if device_conf is not None:
-                            story.append(Paragraph(f"- Device attribution: {device_conf*100:.2f}%", self.styles['Normal']))
+                            story.append(Paragraph(f"- Device attribution: {device_conf*100:.4f}%", self.styles['Normal']))
                         if weights:
                             story.append(Paragraph(f"- Weights: {weights}", self.styles['Normal']))
                     lows = reasoning.get('low_confidence_reasons', [])

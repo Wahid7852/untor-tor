@@ -50,7 +50,7 @@ function FlowViewer() {
         await fetchAnalysisResult(flowId)
         setAnalysisBanner({
           type: 'success',
-          message: `Analysis complete • Confidence ${(data.confidence * 100).toFixed(1)}% • Exit match ${data.exit_match_score?.toFixed(3) || 'N/A'}`
+          message: `Analysis complete • Confidence ${(data.confidence * 100).toFixed(4)}% • Exit match ${data.exit_match_score?.toFixed(4) || 'N/A'}`
         })
         fetchFlows()
         navigate(`/results?flow_id=${flowId}`)
@@ -204,7 +204,7 @@ function FlowViewer() {
                   </td>
                   <td>
                     {flow.tor_confidence !== null && flow.tor_confidence !== undefined
-                      ? (flow.tor_confidence * 100).toFixed(1) + '%'
+                      ? (flow.tor_confidence * 100).toFixed(4) + '%'
                       : 'N/A'}
                   </td>
                   <td>
@@ -292,27 +292,27 @@ function FlowViewer() {
                     <div className="summary-row">
                       <span>Path Confidence</span>
                       <div className="bar"><div className="bar-fill" style={{ width: `${(analysisResult.path_confidence || 0) * 100}%` }} /></div>
-                      <span className="value">{analysisResult.path_confidence !== null ? (analysisResult.path_confidence * 100).toFixed(1) + '%' : 'N/A'}</span>
+                      <span className="value">{analysisResult.path_confidence !== null ? (analysisResult.path_confidence * 100).toFixed(4) + '%' : 'N/A'}</span>
                     </div>
                     <div className="summary-row">
                       <span>Guard Confidence</span>
                       <div className="bar"><div className="bar-fill alt" style={{ width: `${(analysisResult.guard_confidence || 0) * 100}%` }} /></div>
-                      <span className="value">{analysisResult.guard_confidence !== null ? (analysisResult.guard_confidence * 100).toFixed(1) + '%' : 'N/A'}</span>
+                      <span className="value">{analysisResult.guard_confidence !== null ? (analysisResult.guard_confidence * 100).toFixed(4) + '%' : 'N/A'}</span>
                     </div>
                     <div className="summary-kv">
                       <div><strong>Exit Node:</strong> {analysisResult.exit_fingerprint ? analysisResult.exit_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
                       <div><strong>Guard Node:</strong> {analysisResult.guard_fingerprint ? analysisResult.guard_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
                       <div><strong>Middle Node:</strong> {analysisResult.middle_fingerprint ? analysisResult.middle_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
-                      <div><strong>Exit Match Score:</strong> {analysisResult.exit_match_score !== null ? analysisResult.exit_match_score.toFixed(3) : 'N/A'}</div>
+                      <div><strong>Exit Match Score:</strong> {analysisResult.exit_match_score !== null ? analysisResult.exit_match_score.toFixed(4) : 'N/A'}</div>
                     </div>
                   </div>
                 </div>
                 {analysisResult.path_reasoning && analysisResult.path_reasoning.confidence_breakdown && (
                   <div className="detail-row">
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-                      <div><strong>Exit similarity:</strong> {((analysisResult.path_reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(1)}%</div>
-                      <div><strong>Guard confidence:</strong> {((analysisResult.path_reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(1)}%</div>
-                      <div><strong>Device attribution:</strong> {analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== null && analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== undefined ? ((analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(1) + '%' : 'N/A'}</div>
+                      <div><strong>Exit similarity:</strong> {((analysisResult.path_reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(4)}%</div>
+                      <div><strong>Guard confidence:</strong> {((analysisResult.path_reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(4)}%</div>
+                      <div><strong>Device attribution:</strong> {analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== null && analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== undefined ? ((analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(4) + '%' : 'N/A'}</div>
                     </div>
                     {Array.isArray(analysisResult.path_reasoning.low_confidence_reasons) && analysisResult.path_reasoning.low_confidence_reasons.length > 0 && (analysisResult.path_confidence || 0) < 0.5 && (
                       <div style={{ marginTop: 10 }}>
@@ -327,7 +327,7 @@ function FlowViewer() {
                 {analysisResult.device_attribution_confidence !== null && analysisResult.device_attribution_confidence !== undefined && (
                   <>
                     <div className="detail-row">
-                      <strong>Device Attribution Confidence:</strong> {(analysisResult.device_attribution_confidence * 100).toFixed(1)}%
+                      <strong>Device Attribution Confidence:</strong> {(analysisResult.device_attribution_confidence * 100).toFixed(4)}%
                     </div>
                     {analysisResult.side_channel_correlation && analysisResult.side_channel_correlation.probable_same_device && (
                       <div className="detail-row">
