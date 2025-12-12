@@ -10,7 +10,7 @@ import json
 from config.settings import settings
 from database.models import Relay
 from sqlalchemy.ext.asyncio import AsyncSession
-from database.connection import AsyncSessionLocal, get_redis
+import database.connection as dbconn
 
 
 class TorCollector:
@@ -19,14 +19,17 @@ class TorCollector:
     CACHE_KEY_LAST_REFRESH = "tor:relays:last_refresh"
     CACHE_KEY_RELAY_COUNT = "tor:relays:count"
     CACHE_KEY_RELAY_IPS = "tor:relays:ip_addresses"
+    ONIONOO_ETAG_KEY = "tor:onionoo:etag"
+    ONIONOO_LAST_MODIFIED_KEY = "tor:onionoo:last_modified"
     
     def __init__(self):
         self.consensus_url = settings.TOR_CONSENSUS_URL
         self.onionoo_url = settings.ONIONOO_URL
+        # Prevent concurrent refreshes that can deadlock the DB or Redis
+        self.refresh_lock = asyncio.Lock()
     
     async def _get_redis(self):
-        """Get Redis client if available"""
-        return await get_redis()
+        return await dbconn.get_redis()
     
     async def is_refresh_needed(self, force: bool = False) -> bool:
         """Check if relay data refresh is needed based on cache"""
@@ -35,7 +38,7 @@ class TorCollector:
         
         redis = await self._get_redis()
         if not redis:
-            async with AsyncSessionLocal() as db:
+            async with dbconn.AsyncSessionLocal() as db:
                 from sqlalchemy import select, func
                 result = await db.execute(select(func.count(Relay.id)).where(Relay.is_valid == True))
                 count = result.scalar() or 0
@@ -46,7 +49,7 @@ class TorCollector:
             return True
         
         try:
-            last_refresh = datetime.fromisoformat(last_refresh_str.decode())
+            last_refresh = datetime.fromisoformat(last_refresh_str)
             refresh_interval = settings.TOR_REFRESH_INTERVAL
             age_seconds = (datetime.now(timezone.utc) - last_refresh.replace(tzinfo=timezone.utc)).total_seconds()
             return age_seconds > refresh_interval
@@ -82,21 +85,51 @@ class TorCollector:
     
     async def collect_all(self, force: bool = False):
         """Collect all Tor data (only if refresh is needed or forced)"""
-        if not await self.is_refresh_needed(force=force):
-            print("Relay data is fresh, skipping refresh. Use force=True to refresh anyway.")
+        # Only one refresh at a time
+        if self.refresh_lock.locked():
+            print("Refresh already in progress, skipping duplicate request.")
             return
         
-        print("Starting Tor data collection...")
-        relay_count = await self.collect_onionoo()
-        
-        if relay_count > 0:
-            async with AsyncSessionLocal() as db:
-                from sqlalchemy import select
-                result = await db.execute(select(Relay.ip_address).where(Relay.is_valid == True))
-                relay_ips = {ip for ip, in result.all()}
-                await self._update_cache(relay_count, relay_ips)
-        
-        print("Tor data collection complete")
+        async with self.refresh_lock:
+            if not await self.is_refresh_needed(force=force):
+                print("Relay data is fresh, skipping refresh. Use force=True to refresh anyway.")
+                return
+            
+            print("Starting Tor data collection...")
+            redis = await self._get_redis()
+            if redis:
+                try:
+                    await redis.set("tor:refresh:status", "running")
+                    await redis.set("tor:refresh:progress", json.dumps({"percent": 0, "phase": "fetch"}))
+                except Exception:
+                    pass
+            try:
+                # Guard against long hangs: hard timeout for the whole fetch/store cycle
+                relay_count = await asyncio.wait_for(self.collect_onionoo(), timeout=600)
+            except asyncio.TimeoutError:
+                print("ERROR: Tor data collection timed out (5 minutes).")
+                if redis:
+                    try:
+                        await redis.set("tor:refresh:status", "error")
+                        await redis.set("tor:refresh:progress", json.dumps({"percent": 0, "phase": "error", "message": "Timed out fetching Tor data"}))
+                    except Exception:
+                        pass
+                return
+            
+            if relay_count and relay_count > 0:
+                async with dbconn.AsyncSessionLocal() as db:
+                    from sqlalchemy import select
+                    result = await db.execute(select(Relay.ip_address).where(Relay.is_valid == True))
+                    relay_ips = {ip for ip, in result.all()}
+                    await self._update_cache(relay_count, relay_ips)
+            
+            if redis:
+                try:
+                    await redis.set("tor:refresh:progress", json.dumps({"percent": 100, "phase": "store"}))
+                    await redis.set("tor:refresh:status", "complete")
+                except Exception:
+                    pass
+            print("Tor data collection complete")
     
     async def collect_onionoo(self) -> int:
         """Collect relay data from Onionoo API - uses details endpoint for flags
@@ -105,43 +138,111 @@ class TorCollector:
             Number of relays stored
         """
         try:
-            # Increased timeout to 180 seconds (3 minutes) for large responses
-            timeout = aiohttp.ClientTimeout(total=180, connect=30)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                print(f"Fetching relay data from {self.onionoo_url}/details...")
-                # Use /details endpoint to get flags (summary doesn't include flags)
-                async with session.get(f"{self.onionoo_url}/details?type=relay") as response:
-                    if response.status == 200:
-                        print("Received response, parsing JSON...")
-                        data = await response.json()
-                        relays = data.get("relays", [])
-                        print(f"Fetched {len(relays)} relays from Onionoo details endpoint")
-                        
-                        if not relays:
-                            print("Warning: No relays returned from Onionoo API")
-                            return
-                        
-                        print(f"Storing {len(relays)} relays in database...")
-                        async with AsyncSessionLocal() as db:
-                            stored_count = await self._store_relays(db, relays)
+            # Allow generous timeout; Onionoo can be slow/large
+            timeout = aiohttp.ClientTimeout(total=480, connect=60, sock_read=180)
+            attempts = 2
+            for attempt in range(1, attempts + 1):
+                try:
+                    async with aiohttp.ClientSession(timeout=timeout) as session:
+                        print(f"Fetching relay data from {self.onionoo_url}/details... (attempt {attempt}/{attempts})")
+                        headers = {"Accept-Encoding": "gzip, deflate"}
+                        redis = await self._get_redis()
+                        if redis:
                             try:
-                                await db.commit()
-                            except Exception as commit_error:
-                                from sqlalchemy.exc import PendingRollbackError
-                                if isinstance(commit_error, PendingRollbackError):
+                                etag = await redis.get(self.ONIONOO_ETAG_KEY)
+                                last_mod = await redis.get(self.ONIONOO_LAST_MODIFIED_KEY)
+                                if etag:
+                                    headers["If-None-Match"] = etag
+                                if last_mod:
+                                    headers["If-Modified-Since"] = last_mod
+                            except Exception:
+                                pass
+                        async with session.get(f"{self.onionoo_url}/details?type=relay", headers=headers) as response:
+                            if response.status == 200:
+                                # Update progress: fetching phase
+                                if redis:
                                     try:
-                                        await db.rollback()
-                                    except:
+                                        await redis.set("tor:refresh:progress", json.dumps({"percent": 10, "phase": "fetch", "message": "Downloading relay data..."}))
+                                    except Exception:
                                         pass
-                            print(f"Successfully stored {stored_count} relays in database")
-                            return stored_count
-                    else:
-                        error_text = await response.text()
-                        raise Exception(f"Onionoo API returned status {response.status}: {error_text}")
-        except asyncio.TimeoutError:
-            raise Exception("Request to Onionoo API timed out after 3 minutes. The API may be slow or unreachable.")
-        except aiohttp.ClientError as e:
-            raise Exception(f"Network error connecting to Onionoo API: {str(e)}")
+                                print("Received response, parsing JSON...")
+                                data = await response.json()
+                                # Update progress: parsing phase
+                                if redis:
+                                    try:
+                                        await redis.set("tor:refresh:progress", json.dumps({"percent": 20, "phase": "fetch", "message": "Parsing relay data..."}))
+                                    except Exception:
+                                        pass
+                                if redis:
+                                    try:
+                                        etag_hdr = response.headers.get("ETag")
+                                        last_mod_hdr = response.headers.get("Last-Modified")
+                                        if etag_hdr:
+                                            await redis.set(self.ONIONOO_ETAG_KEY, etag_hdr)
+                                        if last_mod_hdr:
+                                            await redis.set(self.ONIONOO_LAST_MODIFIED_KEY, last_mod_hdr)
+                                    except Exception:
+                                        pass
+                                relays = data.get("relays", [])
+                                print(f"Fetched {len(relays)} relays from Onionoo details endpoint")
+                                
+                                if not relays:
+                                    print("Warning: No relays returned from Onionoo API")
+                                    return 0
+                                
+                                # Update progress: starting storage
+                                if redis:
+                                    try:
+                                        await redis.set("tor:refresh:progress", json.dumps({"percent": 30, "phase": "store", "message": f"Storing {len(relays)} relays in database..."}))
+                                    except Exception:
+                                        pass
+                                
+                                print(f"Storing {len(relays)} relays in database...")
+                                async with dbconn.AsyncSessionLocal() as db:
+                                    try:
+                                        # Timeout storage to avoid indefinite hangs on large inserts
+                                        stored_count = await asyncio.wait_for(self._store_relays(db, relays), timeout=240)
+                                    except asyncio.TimeoutError:
+                                        print("ERROR: Storing relays timed out after 4 minutes.")
+                                        if redis:
+                                            try:
+                                                await redis.set("tor:refresh:status", "error")
+                                                await redis.set("tor:refresh:progress", json.dumps({"percent": 50, "phase": "error", "message": "Timed out storing relays"}))
+                                            except Exception:
+                                                pass
+                                        raise
+                                    try:
+                                        await db.commit()
+                                    except Exception as commit_error:
+                                        from sqlalchemy.exc import PendingRollbackError
+                                        if isinstance(commit_error, PendingRollbackError):
+                                            try:
+                                                await db.rollback()
+                                            except:
+                                                pass
+                                    print(f"Successfully stored {stored_count} relays in database")
+                                    return stored_count
+                            elif response.status == 304:
+                                async with dbconn.AsyncSessionLocal() as db:
+                                    from sqlalchemy import select, func
+                                    count_result = await db.execute(select(func.count(Relay.id)).where(Relay.is_valid == True))
+                                    return count_result.scalar() or 0
+                            else:
+                                error_text = await response.text()
+                                raise Exception(f"Onionoo API returned status {response.status}: {error_text}")
+                except asyncio.TimeoutError:
+                    print(f"Attempt {attempt} timed out while fetching Onionoo data.")
+                    if attempt == attempts:
+                        raise Exception("Request to Onionoo API timed out after extended wait. The API may be slow or unreachable.")
+                    await asyncio.sleep(2)
+                    continue
+                except aiohttp.ClientError as e:
+                    if attempt == attempts:
+                        raise Exception(f"Network error connecting to Onionoo API: {str(e)}")
+                    await asyncio.sleep(2)
+                    continue
+            # Should not reach here
+            raise Exception("Failed to fetch Onionoo data after retries.")
         except Exception as e:
             import traceback
             error_trace = traceback.format_exc()
@@ -155,8 +256,15 @@ class TorCollector:
         Returns:
             Number of relays successfully stored
         """
-        from sqlalchemy import insert, update
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy import insert, update, select
+        dialect_name = None
+        try:
+            async with dbconn.AsyncSessionLocal() as _db_detect:
+                dialect_name = _db_detect.bind.dialect.name
+        except Exception:
+            dialect_name = None
+        if dialect_name == 'postgresql':
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
         
         stored_count = 0
         skipped_count = 0
@@ -167,14 +275,16 @@ class TorCollector:
         
         batch_size = 25
         total_batches = (len(relays) + batch_size - 1) // batch_size
-        print(f"Processing {len(relays)} relays in {total_batches} batches of {batch_size}...")
+        if settings.DEBUG:
+            print(f"Processing {len(relays)} relays in {total_batches} batches of {batch_size}...")
         
         for batch_num in range(total_batches):
             start_idx = batch_num * batch_size
             end_idx = min(start_idx + batch_size, len(relays))
             batch = relays[start_idx:end_idx]
             
-            print(f"Processing batch {batch_num + 1}/{total_batches} ({len(batch)} relays)...")
+            if settings.DEBUG:
+                print(f"Processing batch {batch_num + 1}/{total_batches} ({len(batch)} relays)...")
             
             batch_values = []
             for relay_data in batch:
@@ -341,17 +451,21 @@ class TorCollector:
                         'updated_at': stmt.excluded.updated_at
                     }
                 )
-                
-                import time
-                import asyncio
+                import time, asyncio
                 start_time = time.time()
-                
                 try:
                     await asyncio.wait_for(db.execute(stmt), timeout=60.0)
                     await db.commit()
                     elapsed = time.time() - start_time
                     print(f"  ✓ Batch {batch_num + 1}/{total_batches} completed in {elapsed:.2f}s ({len(batch_values)} relays)")
                     print(f"     Progress: {((batch_num + 1) / total_batches * 100):.1f}%")
+                    redis = await self._get_redis()
+                    if redis:
+                        try:
+                            percent = int(((batch_num + 1) / total_batches) * 100)
+                            await redis.set("tor:refresh:progress", json.dumps({"percent": percent, "phase": "store"}))
+                        except Exception:
+                            pass
                 except asyncio.TimeoutError:
                     print(f"  ⚠ Batch {batch_num + 1} timed out after 60s, trying individual inserts...")
                     await db.rollback()
@@ -374,21 +488,37 @@ class TorCollector:
                         await db.flush()
                         await db.commit()
                         individual_success += 1
-                    except Exception as relay_error:
+                    except Exception:
                         try:
                             await db.rollback()
                         except Exception:
                             pass
-                        print(f"  ✗ Failed on relay {idx + 1} in batch {batch_num + 1}:")
-                        fp = relay_dict.get('id', 'N/A')
-                        if isinstance(fp, str):
-                            fp_display = fp[:16] + '...'
-                        else:
-                            fp_display = str(fp)
-                        print(f"    Fingerprint: {fp_display}")
-                        print(f"    Error: {relay_error}")
                         continue
                 print(f"  ✓ Batch {batch_num + 1} completed via individual inserts ({individual_success}/{len(batch_values)} relays)")
+        else:
+            individual_success = 0
+            for relay_dict in batch_values:
+                try:
+                    result = await db.execute(select(Relay).where(Relay.id == relay_dict['id']))
+                    existing = result.scalar_one_or_none()
+                    if existing:
+                        for k, v in relay_dict.items():
+                            setattr(existing, k, v)
+                        await db.flush()
+                        await db.commit()
+                    else:
+                        relay = Relay(**relay_dict)
+                        db.add(relay)
+                        await db.flush()
+                        await db.commit()
+                        individual_success += 1
+                except Exception:
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
+                    continue
+            print(f"  ✓ Batch {batch_num + 1}/{total_batches} stored (sqlite fallback)")
         
         print(f"\n{'='*60}")
         print(f"RELAY STORAGE SUMMARY")
@@ -430,7 +560,7 @@ class TorCollector:
                                             filtered_ids.append(r_data['id'])
                             
                             if filtered_ids:
-                                async with AsyncSessionLocal() as db:
+                                async with dbconn.AsyncSessionLocal() as db:
                                     from sqlalchemy import select
                                     result = await db.execute(
                                         select(Relay).where(Relay.id.in_(filtered_ids)).limit(100)
@@ -438,7 +568,7 @@ class TorCollector:
                                     return list(result.scalars().all())
                         else:
                             # No metadata, just return all cached exits (time filtering skipped for speed)
-                            async with AsyncSessionLocal() as db:
+                            async with dbconn.AsyncSessionLocal() as db:
                                 from sqlalchemy import select
                                 result = await db.execute(
                                     select(Relay).where(Relay.id.in_(exit_ids)).limit(100)
@@ -448,7 +578,7 @@ class TorCollector:
                 pass
         
         # Fallback to database query (only if cache miss)
-        async with AsyncSessionLocal() as db:
+        async with dbconn.AsyncSessionLocal() as db:
             from sqlalchemy import select, and_
             
             result = await db.execute(
@@ -488,7 +618,7 @@ class TorCollector:
                 if cached:
                     import json
                     guard_ids = json.loads(cached)
-                    async with AsyncSessionLocal() as db:
+                    async with dbconn.AsyncSessionLocal() as db:
                         from sqlalchemy import select
                         result = await db.execute(
                             select(Relay).where(Relay.id.in_(guard_ids))
@@ -497,7 +627,7 @@ class TorCollector:
             except Exception:
                 pass
         
-        async with AsyncSessionLocal() as db:
+        async with dbconn.AsyncSessionLocal() as db:
             from sqlalchemy import select
             
             result = await db.execute(
@@ -524,7 +654,7 @@ class TorCollector:
         if redis_client is None:
             return  # Redis not available, skip caching
         redis = redis_client
-        async with AsyncSessionLocal() as db:
+        async with dbconn.AsyncSessionLocal() as db:
             from sqlalchemy import select
             
             result = await db.execute(select(Relay))
