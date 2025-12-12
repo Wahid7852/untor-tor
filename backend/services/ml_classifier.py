@@ -1,12 +1,13 @@
-"""
-Machine learning classifier for Tor flow detection
-"""
 import numpy as np
 import pickle
 import os
 from typing import List, Tuple
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import StandardScaler
+try:
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.preprocessing import StandardScaler
+    _SKLEARN_OK = True
+except Exception:
+    _SKLEARN_OK = False
 from database.models import Flow
 from config.settings import settings
 
@@ -16,7 +17,7 @@ class TorFlowClassifier:
     
     def __init__(self):
         self.model = None
-        self.scaler = StandardScaler()
+        self.scaler = StandardScaler() if _SKLEARN_OK else None
         self.feature_names = [
             'iat_mean', 'iat_std', 'iat_min', 'iat_max',
             'burst_count', 'burst_duration',
@@ -28,21 +29,28 @@ class TorFlowClassifier:
         self.load_or_train()
     
     def load_or_train(self):
-        """Load existing model or train new one"""
+        if not _SKLEARN_OK:
+            return
         if os.path.exists(settings.ML_MODEL_PATH):
             try:
-                with open(settings.ML_MODEL_PATH, 'rb') as f:
-                    data = pickle.load(f)
-                    self.model = data['model']
-                    self.scaler = data['scaler']
+                import warnings
+                # Suppress sklearn version warnings when loading old models
+                with warnings.catch_warnings():
+                    warnings.filterwarnings('ignore', category=UserWarning, module='sklearn')
+                    with open(settings.ML_MODEL_PATH, 'rb') as f:
+                        data = pickle.load(f)
+                        self.model = data['model']
+                        self.scaler = data['scaler']
                 return
-            except:
+            except Exception as e:
+                print(f"Warning: Could not load existing model: {e}. Training new model...")
                 pass
         
         self._train_default_model()
     
     def _train_default_model(self):
-        """Train a default model with synthetic data"""
+        if not _SKLEARN_OK:
+            return
         n_samples = 2000
         X = np.random.rand(n_samples, len(self.feature_names))
         
@@ -81,7 +89,6 @@ class TorFlowClassifier:
         
     
     def extract_features(self, flow: Flow) -> np.ndarray:
-        """Extract feature vector from flow"""
         features = []
         for name in self.feature_names:
             value = getattr(flow, name, 0.0)
@@ -91,36 +98,38 @@ class TorFlowClassifier:
         return np.array(features).reshape(1, -1)
     
     def predict(self, flow: Flow) -> Tuple[bool, float]:
-        """Predict if flow is Tor traffic"""
-        features = self.extract_features(flow)
-        features_scaled = self.scaler.transform(features)
-        
-        prediction = self.model.predict(features_scaled)[0]
-        probability = self.model.predict_proba(features_scaled)[0][1]
-        
-        return bool(prediction), float(probability)
+        if self.model and self.scaler:
+            features = self.extract_features(flow)
+            features_scaled = self.scaler.transform(features)
+            prediction = self.model.predict(features_scaled)[0]
+            probability = self.model.predict_proba(features_scaled)[0][1]
+            return bool(prediction), float(probability)
+        return self._heuristic_predict(flow)
     
     def predict_batch(self, flows: List[Flow], threshold: float = 0.4) -> List[Tuple[bool, float]]:
-        """
-        Predict for multiple flows
-        
-        Args:
-            flows: List of flows to predict
-            threshold: Confidence threshold (default 0.4, lower = more sensitive)
-        
-        Returns:
-            List of (is_tor, confidence_score) tuples
-        """
         if not flows:
             return []
-        
-        # Extract features
-        X = np.array([self.extract_features(flow).flatten() for flow in flows])
-        X_scaled = self.scaler.transform(X)
-        
-        # Predict probabilities
-        probabilities = self.model.predict_proba(X_scaled)[:, 1]
-        predictions = probabilities >= threshold
-        
-        return [(bool(p), float(prob)) for p, prob in zip(predictions, probabilities)]
+        if self.model and self.scaler:
+            X = np.array([self.extract_features(flow).flatten() for flow in flows])
+            X_scaled = self.scaler.transform(X)
+            probabilities = self.model.predict_proba(X_scaled)[:, 1]
+            predictions = probabilities >= threshold
+            return [(bool(p), float(prob)) for p, prob in zip(predictions, probabilities)]
+        return [self._heuristic_predict(flow) for flow in flows]
+
+    def _heuristic_predict(self, flow: Flow) -> Tuple[bool, float]:
+        score = 0.0
+        if getattr(flow, 'entropy_score', 0) and flow.entropy_score > 0.2:
+            score += 0.4
+        if getattr(flow, 'iat_std', None) is not None and flow.iat_std < 0.5:
+            score += 0.2
+        if getattr(flow, 'burst_count', 0) and flow.burst_count > 0:
+            score += 0.2
+        if getattr(flow, 'packet_count', 0) and flow.packet_count > 2:
+            score += 0.1
+        if getattr(flow, 'byte_count', 0) and getattr(flow, 'packet_count', 0):
+            avg = flow.byte_count / max(flow.packet_count, 1)
+            if 300 <= avg <= 2000:
+                score += 0.1
+        return (score >= 0.5, min(score, 0.95))
 

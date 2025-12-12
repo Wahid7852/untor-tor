@@ -1,6 +1,3 @@
-"""
-PCAP file processing and flow extraction
-"""
 import scapy.all as scapy
 from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.l2 import ARP, Ether
@@ -233,7 +230,7 @@ class PCAPProcessor:
         tcp_window_mean = float(np.mean(tcp_windows)) if tcp_windows else None
         
         sizes = [p.size for p in packets]
-        size_counts = {}
+        size_counts: Dict[int, int] = {}
         for size in sizes:
             size_counts[size] = size_counts.get(size, 0) + 1
         

@@ -1,7 +1,3 @@
-"""
-Side-channel analysis for cross-device source attribution
-Identifies whether Tor flows and non-Tor flows originate from the same physical device
-"""
 import scapy.all as scapy
 from scapy.layers.inet import IP, TCP, UDP, ICMP
 from scapy.layers.l2 import ARP, Ether
@@ -294,7 +290,7 @@ class SideChannelAnalyzer:
                 if isinstance(end_time, datetime):
                     end_ts = end_time.timestamp()
                 else:
-                    end_ts = float(end_time)
+                    end_ts = float(end_time) if end_time is not None else start_ts
                 
                 # Add timing points for burst detection
                 # Use packet_count to estimate burst times
@@ -379,15 +375,16 @@ class SideChannelAnalyzer:
         if len(arp_times) > 1:
             arp_intervals = [arp_times[i+1] - arp_times[i] for i in range(len(arp_times)-1)]
             if arp_intervals:
-                fingerprint.arp_retry_interval = np.mean(arp_intervals)
-                fingerprint.arp_frequency = 1.0 / fingerprint.arp_retry_interval if fingerprint.arp_retry_interval > 0 else None
+                fingerprint.arp_retry_interval = float(np.mean(arp_intervals))
+                interval = fingerprint.arp_retry_interval
+                fingerprint.arp_frequency = (1.0 / interval) if (interval is not None and interval > 0) else None
         
         self.os_fingerprints[ip_address] = fingerprint
         return fingerprint
     
     def find_timing_correlations(self, tor_flow: Dict) -> List[TimingCorrelation]:
         """Find timing correlations between Tor flow and non-Tor packets"""
-        correlations = []
+        correlations: List[TimingCorrelation] = []
         
         if not tor_flow.get('is_tor_predicted', False):
             return correlations
@@ -413,7 +410,7 @@ class SideChannelAnalyzer:
         if isinstance(end_time, datetime):
             end_ts = end_time.timestamp()
         else:
-            end_ts = float(end_time)
+            end_ts = float(end_time) if end_time is not None else start_ts
         
         # Find non-Tor packets from same IP within timing window
         for non_tor in self.non_tor_packets:

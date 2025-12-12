@@ -2,7 +2,11 @@
 Timing correlation engine using DTW and relay matching
 """
 import numpy as np
-from scipy.spatial.distance import euclidean
+try:
+    from scipy.spatial.distance import euclidean
+except Exception:
+    def euclidean(a, b):
+        return float(np.linalg.norm(a - b))
 try:
     from fastdtw import fastdtw
 except ImportError:
@@ -55,13 +59,14 @@ class CorrelationEngine:
     
     def compute_flow_timing_signature(self, flow: Flow) -> np.ndarray:
         """Compute timing signature from flow features"""
-        signature = np.array([
-            flow.iat_mean,
-            flow.iat_std,
-            flow.burst_count / max(flow.duration, 0.001),
-            flow.throughput_mean,
-            flow.entropy_score
-        ])
+        iat_mean = float(flow.iat_mean or 0.0)
+        iat_std = float(flow.iat_std or 0.0)
+        burst_count = float(flow.burst_count or 0.0)
+        duration = float(flow.duration or 0.0)
+        burst_rate = burst_count / (duration if duration > 0.001 else 0.001)
+        throughput_mean = float(flow.throughput_mean or 0.0)
+        entropy_score = float(flow.entropy_score or 0.0)
+        signature = np.array([iat_mean, iat_std, burst_rate, throughput_mean, entropy_score], dtype=float)
         return signature
     
     def compute_relay_timing_profile(self, relay: Relay) -> np.ndarray:
@@ -71,31 +76,29 @@ class CorrelationEngine:
             import json
             profile = json.loads(relay.timing_profile) if isinstance(relay.timing_profile, str) else relay.timing_profile
             return np.array([
-                profile.get('iat_mean', 0.05),
-                profile.get('iat_std', 0.01),
-                profile.get('burst_rate', 0.1),
-                relay.bandwidth / 1000000.0 if relay.bandwidth else 1.0,  # Normalize bandwidth
-                profile.get('entropy', 0.8)
-            ])
+                float(profile.get('iat_mean', 0.05)),
+                float(profile.get('iat_std', 0.01)),
+                float(profile.get('burst_rate', 0.1)),
+                float(relay.bandwidth / 1000000.0) if relay.bandwidth else 1.0,
+                float(profile.get('entropy', 0.8))
+            ], dtype=float)
         
         # Default profile based on bandwidth
-        bandwidth_norm = relay.bandwidth / 1000000.0 if relay.bandwidth else 1.0
-        return np.array([
-            0.05,  # Default IAT mean
-            0.01,  # Default IAT std
-            0.1,   # Default burst rate
-            bandwidth_norm,
-            0.8    # Default entropy
-        ])
+        bandwidth_norm = float(relay.bandwidth / 1000000.0) if relay.bandwidth else 1.0
+        return np.array([0.05, 0.01, 0.1, bandwidth_norm, 0.8], dtype=float)
     
     def dtw_distance(self, sig1: np.ndarray, sig2: np.ndarray) -> float:
         """Compute DTW distance between two timing signatures"""
         try:
-            distance, _ = fastdtw(sig1, sig2, dist=euclidean)
+            s1 = np.asarray(sig1, dtype=float)
+            s2 = np.asarray(sig2, dtype=float)
+            distance, _ = fastdtw(s1, s2, dist=euclidean)
             return float(distance)
         except:
             # Fallback to Euclidean distance
-            return float(np.linalg.norm(sig1 - sig2))
+            s1 = np.asarray(sig1, dtype=float)
+            s2 = np.asarray(sig2, dtype=float)
+            return float(np.linalg.norm(s1 - s2))
     
     async def _get_cached_all_exits(self, db: AsyncSession):
         """Get all exit relays with caching"""
@@ -132,69 +135,66 @@ class CorrelationEngine:
         
         return exits
     
-    async def find_matching_exit(self, flow: Flow) -> Optional[Tuple[Relay, float]]:
+    async def find_matching_exit(self, flow: Flow, db: AsyncSession) -> Optional[Tuple[Relay, float]]:
         """Find the best matching exit relay for a flow (optimized with caching)"""
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            
-            # Check IP match first (most specific, no cache needed)
-            ip_match_result = await db.execute(
-                select(Relay).where(
-                    Relay.ip_address == flow.dst_ip,
-                    Relay.is_exit == True,
-                    Relay.is_valid == True
-                )
+        from sqlalchemy import select
+        
+        ip_match_result = await db.execute(
+            select(Relay).where(
+                Relay.ip_address == flow.dst_ip,
+                Relay.is_exit == True,
+                Relay.is_valid == True
             )
-            ip_match = ip_match_result.scalar_one_or_none()
-            if ip_match:
-                return (ip_match, 0.95)
-            
-            # Try cached active exits first
-            active_exits = await self.tor_collector.get_active_exits(
-                flow.start_time,
-                flow.end_time
+        )
+        ip_match = ip_match_result.scalar_one_or_none()
+        if ip_match:
+            return (ip_match, 0.95)
+        
+        active_exits = await self.tor_collector.get_active_exits(
+            flow.start_time,
+            flow.end_time
+        )
+        
+        if not active_exits:
+            active_exits = await self._get_cached_all_exits(db)
+        
+        if not active_exits:
+            any_exit_result = await db.execute(
+                select(Relay).where(Relay.is_exit == True).limit(1)
             )
+            any_exit = any_exit_result.scalar_one_or_none()
+            if any_exit:
+                return (any_exit, 0.3)
+            return None
+        
+        if len(active_exits) > settings.MAX_CANDIDATE_EXITS:
+            active_exits = sorted(active_exits, key=lambda r: r.bandwidth or 0, reverse=True)[:settings.MAX_CANDIDATE_EXITS]
+        
+        flow_sig = self.compute_flow_timing_signature(flow)
+        
+        best_match = None
+        best_score = float('inf')
+        
+        for exit_relay in active_exits:
+            relay_sig = self.compute_relay_timing_profile(exit_relay)
+            distance = self.dtw_distance(flow_sig, relay_sig)
+            score = distance
             
-            if not active_exits:
-                active_exits = await self._get_cached_all_exits(db)
-            
-            if not active_exits:
-                any_exit_result = await db.execute(
-                    select(Relay).where(Relay.is_exit == True).limit(1)
-                )
-                any_exit = any_exit_result.scalar_one_or_none()
-                if any_exit:
-                    return (any_exit, 0.3)
-                return None
-            
-            if len(active_exits) > settings.MAX_CANDIDATE_EXITS:
-                active_exits = sorted(active_exits, key=lambda r: r.bandwidth or 0, reverse=True)[:settings.MAX_CANDIDATE_EXITS]
-            
-            flow_sig = self.compute_flow_timing_signature(flow)
-            
-            best_match = None
-            best_score = float('inf')
-            
-            for exit_relay in active_exits:
-                relay_sig = self.compute_relay_timing_profile(exit_relay)
-                distance = self.dtw_distance(flow_sig, relay_sig)
-                score = distance
-                
-                if score < best_score:
-                    best_score = score
-                    best_match = exit_relay
-            
-            if best_match:
-                max_distance = 10.0
-                similarity = max(0.0, 1.0 - (best_score / max_distance))
-                min_score = max(0.1, settings.MIN_CORRELATION_SCORE * 0.5)
-                if similarity >= min_score:
-                    return (best_match, similarity)
-                return (best_match, max(0.2, similarity))
-            
-            if active_exits:
-                best_bandwidth = max(active_exits, key=lambda r: r.bandwidth or 0)
-                return (best_bandwidth, 0.2)
+            if score < best_score:
+                best_score = score
+                best_match = exit_relay
+        
+        if best_match:
+            max_distance = 10.0
+            similarity = max(0.0, 1.0 - (best_score / max_distance))
+            min_score = max(0.1, settings.MIN_CORRELATION_SCORE * 0.5)
+            if similarity >= min_score:
+                return (best_match, similarity)
+            return (best_match, max(0.2, similarity))
+        
+        if active_exits:
+            best_bandwidth = max(active_exits, key=lambda r: r.bandwidth or 0)
+            return (best_bandwidth, 0.2)
         
         return None
     
@@ -211,7 +211,8 @@ class CorrelationEngine:
         use_provided_session = db is not None
         
         if use_provided_session:
-            # Use the provided session
+            if db is None:
+                return None
             return await self._correlate_flow_with_session(flow, pcap_path, db, commit=False)
         else:
             # Create a new session
@@ -220,8 +221,10 @@ class CorrelationEngine:
     
     async def _correlate_flow_with_session(self, flow: Flow, pcap_path: Optional[str], db: AsyncSession, commit: bool = True) -> Optional[AnalysisResult]:
         """Internal method to correlate flow with a specific session"""
+        if db is None:
+            raise RuntimeError("Database session not provided")
         # Use the provided session for find_matching_exit to avoid creating new sessions
-        exit_match = await self.find_matching_exit(flow)
+        exit_match = await self.find_matching_exit(flow, db)
         
         if not exit_match:
             from sqlalchemy import select
@@ -246,7 +249,7 @@ class CorrelationEngine:
         
         exit_relay, exit_score = exit_match
         
-        path_result = await self.reconstruct_path(flow, exit_relay, exit_score)
+        path_result = await self.reconstruct_path(flow, exit_relay, exit_score, db)
         
         device_attribution_confidence = None
         side_channel_correlation = None
@@ -359,70 +362,67 @@ class CorrelationEngine:
         
         return relays
     
-    async def reconstruct_path(self, flow: Flow, exit_relay: Relay, exit_score: float) -> dict:
+    async def reconstruct_path(self, flow: Flow, exit_relay: Relay, exit_score: float, db: AsyncSession) -> dict:
         """Reconstruct guard -> middle -> exit path (with caching)"""
-        async with AsyncSessionLocal() as db:
-            from sqlalchemy import select
-            import random
-            
-            # Use cached guards
-            async def get_guards(db):
-                result = await db.execute(
-                    select(Relay).where(
-                        Relay.is_guard == True,
-                        Relay.is_valid == True
-                    ).limit(100)
-                )
-                return list(result.scalars().all())
-            
-            guards = await self._get_cached_relays("tor:relays:guards", get_guards, db)
-            
-            # Use cached middles
-            async def get_middles(db):
-                result = await db.execute(
-                    select(Relay).where(
-                        Relay.is_middle == True,
-                        Relay.is_valid == True,
-                        Relay.id != exit_relay.id
-                    ).limit(100)
-                )
-                return list(result.scalars().all())
-            
-            middles = await self._get_cached_relays("tor:relays:middles", get_middles, db)
-            
-            if not guards or not middles:
-                return {
-                    'guard': None,
-                    'middle': None,
-                    'confidence': 0.0,
-                    'guard_confidence': 0.0,
-                    'reasoning': {},
-                    'alternatives': []
-                }
-            
-            guard_weights = [g.bandwidth or 1000 for g in guards]
-            middle_weights = [m.bandwidth or 1000 for m in middles]
-            
-            guard_total = sum(guard_weights)
-            middle_total = sum(middle_weights)
-            guard_probs = [w / guard_total for w in guard_weights]
-            middle_probs = [w / middle_total for w in middle_weights]
-            
-            selected_guard = np.random.choice(guards, p=guard_probs)
-            selected_middle = np.random.choice(middles, p=middle_probs)
-            
-            guard_confidence = selected_guard.bandwidth / max(guard_weights) if guard_weights else 0.5
-            
+        from sqlalchemy import select
+        import random
+        
+        async def get_guards(db):
+            result = await db.execute(
+                select(Relay).where(
+                    Relay.is_guard == True,
+                    Relay.is_valid == True
+                ).limit(100)
+            )
+            return list(result.scalars().all())
+        
+        guards = await self._get_cached_relays("tor:relays:guards", get_guards, db)
+        
+        async def get_middles(db):
+            result = await db.execute(
+                select(Relay).where(
+                    Relay.is_middle == True,
+                    Relay.is_valid == True,
+                    Relay.id != exit_relay.id
+                ).limit(100)
+            )
+            return list(result.scalars().all())
+        
+        middles = await self._get_cached_relays("tor:relays:middles", get_middles, db)
+        
+        if not guards or not middles:
             return {
-                'guard': selected_guard.id,
-                'middle': selected_middle.id,
-                'confidence': exit_score * 0.7 + guard_confidence * 0.3,
-                'guard_confidence': guard_confidence,
-                'reasoning': {
-                    'exit_selection': 'DTW timing correlation',
-                    'guard_selection': 'Bandwidth-weighted selection',
-                    'middle_selection': 'Bandwidth-weighted selection'
-                },
+                'guard': None,
+                'middle': None,
+                'confidence': 0.0,
+                'guard_confidence': 0.0,
+                'reasoning': {},
                 'alternatives': []
             }
+        
+        guard_weights = [g.bandwidth or 1000 for g in guards]
+        middle_weights = [m.bandwidth or 1000 for m in middles]
+        
+        guard_total = sum(guard_weights)
+        middle_total = sum(middle_weights)
+        guard_probs = [w / guard_total for w in guard_weights]
+        middle_probs = [w / middle_total for w in middle_weights]
+        
+        selected_guard = np.random.choice(guards, p=guard_probs)
+        selected_middle = np.random.choice(middles, p=middle_probs)
+        
+        guard_confidence = selected_guard.bandwidth / max(guard_weights) if guard_weights else 0.5
+        
+        return {
+            'guard': selected_guard.id,
+            'middle': selected_middle.id,
+            'confidence': exit_score * 0.7 + guard_confidence * 0.3,
+            'guard_confidence': guard_confidence,
+            'reasoning': {
+                'exit_selection': 'DTW timing correlation',
+                'guard_selection': 'Bandwidth-weighted selection',
+                'middle_selection': 'Bandwidth-weighted selection'
+            },
+            'alternatives': []
+        }
 
