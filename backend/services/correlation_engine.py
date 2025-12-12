@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from services.tor_collector import TorCollector
 from services.side_channel_analyzer import SideChannelAnalyzer
+from services.guard_estimator import GuardEstimator
 from config.settings import settings
 
 
@@ -148,7 +149,7 @@ class CorrelationEngine:
         )
         ip_match = ip_match_result.scalar_one_or_none()
         if ip_match:
-            return (ip_match, 0.95)
+            return (ip_match, 0.99)
         
         active_exits = await self.tor_collector.get_active_exits(
             flow.start_time,
@@ -174,10 +175,15 @@ class CorrelationEngine:
         
         best_match = None
         best_score = float('inf')
+        distances = []
+        feature_weights = np.asarray([0.3, 0.2, 0.2, 0.2, 0.1], dtype=float)
         
         for exit_relay in active_exits:
             relay_sig = self.compute_relay_timing_profile(exit_relay)
-            distance = self.dtw_distance(flow_sig, relay_sig)
+            weighted_flow = np.asarray(flow_sig, dtype=float) * feature_weights
+            weighted_relay = np.asarray(relay_sig, dtype=float) * feature_weights
+            distance = self.dtw_distance(weighted_flow, weighted_relay)
+            distances.append((exit_relay, float(distance)))
             score = distance
             
             if score < best_score:
@@ -185,8 +191,11 @@ class CorrelationEngine:
                 best_match = exit_relay
         
         if best_match:
-            max_distance = 10.0
-            similarity = max(0.0, 1.0 - (best_score / max_distance))
+            all_ds = [d for _, d in distances]
+            min_d = min(all_ds) if all_ds else best_score
+            max_d = max(all_ds) if all_ds else best_score + 1.0
+            denom = (max_d - min_d) if (max_d - min_d) > 1e-6 else 1.0
+            similarity = max(0.0, 1.0 - ((best_score - min_d) / denom))
             min_score = max(0.1, settings.MIN_CORRELATION_SCORE * 0.5)
             if similarity >= min_score:
                 return (best_match, similarity)
@@ -292,7 +301,49 @@ class CorrelationEngine:
             except Exception:
                 pass
         
-        # Ensure all JSON fields are properly serializable
+        base_confidence = float(path_result.get('confidence', exit_score))
+        guard_conf = float(path_result.get('guard_confidence', 0.0))
+        exit_similarity = float(exit_score)
+        device_conf = float(device_attribution_confidence) if device_attribution_confidence is not None else None
+        base_blend = 0.85 if device_conf is not None else 1.0
+        device_blend = 0.15 if device_conf is not None else 0.0
+        final_confidence = min(1.0, base_confidence * base_blend + (device_conf or 0.0) * device_blend)
+        path_result['confidence'] = final_confidence
+        
+        exit_method = 'ip_match' if exit_similarity >= 0.9 else ('fallback' if exit_similarity <= 0.25 else 'dtw_match')
+        low_reasons = []
+        if exit_similarity < 0.4:
+            low_reasons.append('weak exit timing similarity')
+        if guard_conf < 0.5:
+            low_reasons.append('low guard confidence')
+        if device_conf is None:
+            low_reasons.append('no side-channel evidence')
+        elif device_conf < 0.5:
+            low_reasons.append('weak side-channel corroboration')
+        if (flow.packet_count or 0) < 100:
+            low_reasons.append('limited packet count')
+        if (flow.burst_count or 0) < 2:
+            low_reasons.append('insufficient burst activity')
+        
+        reasoning = path_result.get('reasoning', {})
+        reasoning.update({
+            'exit_selection': 'IP address match' if exit_method == 'ip_match' else ('Fallback selection' if exit_method == 'fallback' else 'DTW timing correlation'),
+            'confidence_breakdown': {
+                'exit_similarity': exit_similarity,
+                'guard_confidence': guard_conf,
+                'device_attribution_confidence': device_conf if device_conf is not None else None,
+                'weights': {
+                    'exit': 0.7,
+                    'guard': 0.3,
+                    'base_blend': base_blend,
+                    'device_blend': device_blend
+                },
+                'final_confidence': final_confidence
+            },
+            'low_confidence_reasons': low_reasons
+        })
+        path_result['reasoning'] = reasoning
+        
         path_reasoning = make_json_serializable(path_result.get('reasoning', {}))
         alternative_paths = make_json_serializable(path_result.get('alternatives', []))
         side_channel_correlation_clean = make_json_serializable(side_channel_correlation) if side_channel_correlation else None
@@ -366,6 +417,7 @@ class CorrelationEngine:
         """Reconstruct guard -> middle -> exit path (with caching)"""
         from sqlalchemy import select
         import random
+        ge = GuardEstimator()
         
         async def get_guards(db):
             result = await db.execute(
@@ -400,27 +452,35 @@ class CorrelationEngine:
                 'alternatives': []
             }
         
-        guard_weights = [g.bandwidth or 1000 for g in guards]
-        middle_weights = [m.bandwidth or 1000 for m in middles]
+        guard_prob_map = await ge.monte_carlo_sample(db, exit_relay)
+        if guard_prob_map:
+            sorted_guards = sorted(guards, key=lambda g: guard_prob_map.get(g.id, 0.0), reverse=True)
+            selected_guard = sorted_guards[0]
+            guard_confidence = float(guard_prob_map.get(selected_guard.id, 0.0))
+        else:
+            guard_weights = [g.bandwidth or 1000 for g in guards]
+            guard_total = sum(guard_weights)
+            guard_probs = [w / guard_total for w in guard_weights] if guard_total > 0 else [1.0 / len(guards)] * len(guards)
+            selected_guard = np.random.choice(guards, p=guard_probs)
+            guard_confidence = selected_guard.bandwidth / max(guard_weights) if guard_weights else 0.5
         
-        guard_total = sum(guard_weights)
-        middle_total = sum(middle_weights)
-        guard_probs = [w / guard_total for w in guard_weights]
-        middle_probs = [w / middle_total for w in middle_weights]
-        
-        selected_guard = np.random.choice(guards, p=guard_probs)
-        selected_middle = np.random.choice(middles, p=middle_probs)
-        
-        guard_confidence = selected_guard.bandwidth / max(guard_weights) if guard_weights else 0.5
+        middle_weights = [m.bandwidth or 1000 for m in middles if m.id != selected_guard.id and m.id != exit_relay.id]
+        middle_candidates = [m for m in middles if m.id != selected_guard.id and m.id != exit_relay.id]
+        if middle_weights and middle_candidates:
+            mt = sum(middle_weights)
+            middle_probs = [w / mt for w in middle_weights]
+            selected_middle = np.random.choice(middle_candidates, p=middle_probs)
+        else:
+            selected_middle = random.choice(middles)
         
         return {
             'guard': selected_guard.id,
             'middle': selected_middle.id,
-            'confidence': exit_score * 0.7 + guard_confidence * 0.3,
+            'confidence': exit_score * 0.6 + guard_confidence * 0.4,
             'guard_confidence': guard_confidence,
             'reasoning': {
                 'exit_selection': 'DTW timing correlation',
-                'guard_selection': 'Bandwidth-weighted selection',
+                'guard_selection': 'Monte Carlo routing probability' if guard_prob_map else 'Bandwidth-weighted selection',
                 'middle_selection': 'Bandwidth-weighted selection'
             },
             'alternatives': []
