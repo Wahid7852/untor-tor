@@ -77,52 +77,111 @@ class ReportGenerator:
         story.append(Spacer(1, 0.2*inch))
         
         # Results table
-        story.append(Paragraph("Analysis Results", self.styles['SectionHeader']))
-        
-        # Table data
-        table_data = [['Flow ID', 'Exit Node', 'Guard Node', 'Confidence', 'Timestamp']]
-        
-        for result in results[:50]:  # Limit to 50 for readability
-            flow_id_short = result.flow_id[:8] + "..."
-            exit_short = result.exit_fingerprint[:8] + "..." if result.exit_fingerprint else "N/A"
-            guard_short = result.guard_fingerprint[:8] + "..." if result.guard_fingerprint else "N/A"
-            confidence = f"{result.path_confidence:.2f}" if result.path_confidence else "N/A"
-            timestamp = result.analysis_timestamp.strftime('%Y-%m-%d %H:%M') if result.analysis_timestamp else "N/A"
-            
+        story.append(Paragraph("Analysis Results (Overview)", self.styles['SectionHeader']))
+
+        # Table data with full identifiers and precise values
+        table_data = [['Flow ID', 'Exit Fingerprint', 'Guard Fingerprint', 'Path Confidence', 'Exit Match', 'Timestamp']]
+
+        for result in results[:100]:  # show more rows, still bounded
+            flow_id_full = result.flow_id or "N/A"
+            exit_full = result.exit_fingerprint or "N/A"
+            guard_full = result.guard_fingerprint or "N/A"
+            path_conf = (f"{result.path_confidence:.4f}" if result.path_confidence is not None else "N/A")
+            exit_match = (f"{result.exit_match_score:.4f}" if result.exit_match_score is not None else "N/A")
+            timestamp = result.analysis_timestamp.strftime('%Y-%m-%d %H:%M:%S') if result.analysis_timestamp else "N/A"
+
             table_data.append([
-                flow_id_short,
-                exit_short,
-                guard_short,
-                confidence,
+                flow_id_full,
+                exit_full,
+                guard_full,
+                path_conf,
+                exit_match,
                 timestamp
             ])
-        
-        table = Table(table_data, colWidths=[1.5*inch, 1.5*inch, 1.5*inch, 1*inch, 1.5*inch])
+
+        # wider columns to avoid truncation and allow wrapping
+        table = Table(table_data, colWidths=[2.8*inch, 2.8*inch, 2.8*inch, 1.2*inch, 1.2*inch, 1.8*inch])
         table.setStyle(TableStyle([
             ('BACKGROUND', (0, 0), (-1, 0), colors.grey),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('ALIGN', (0, 0), (-1, 0), 'CENTER'),
+            ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
             ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
             ('FONTSIZE', (0, 0), (-1, 0), 10),
             ('BOTTOMPADDING', (0, 0), (-1, 0), 12),
-            ('BACKGROUND', (0, 1), (-1, -1), colors.beige),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.whitesmoke),
             ('GRID', (0, 0), (-1, -1), 1, colors.black)
         ]))
         
         story.append(table)
         story.append(Spacer(1, 0.3*inch))
         
-        # Detailed results
+        # Detailed results with full reasoning and device data
         story.append(Paragraph("Detailed Analysis", self.styles['SectionHeader']))
-        
-        for i, result in enumerate(results[:10], 1):  # Limit to 10 detailed
+
+        for i, result in enumerate(results[:20], 1):  # show more detailed items, still bounded
             story.append(Paragraph(f"Flow {i}", self.styles['Heading3']))
             story.append(Paragraph(f"Flow ID: {result.flow_id}", self.styles['Normal']))
-            story.append(Paragraph(f"Exit Node: {result.exit_fingerprint or 'N/A'}", self.styles['Normal']))
-            story.append(Paragraph(f"Guard Node: {result.guard_fingerprint or 'N/A'}", self.styles['Normal']))
-            story.append(Paragraph(f"Path Confidence: {result.path_confidence:.2%}" if result.path_confidence else "Path Confidence: N/A", self.styles['Normal']))
-            story.append(Paragraph(f"Exit Match Score: {result.exit_match_score:.2f}" if result.exit_match_score else "Exit Match Score: N/A", self.styles['Normal']))
-            story.append(Spacer(1, 0.1*inch))
+            story.append(Paragraph(f"Exit Fingerprint: {result.exit_fingerprint or 'N/A'}", self.styles['Normal']))
+            story.append(Paragraph(f"Guard Fingerprint: {result.guard_fingerprint or 'N/A'}", self.styles['Normal']))
+            story.append(Paragraph(
+                f"Path Confidence: {result.path_confidence*100:.2f}%" if result.path_confidence is not None else "Path Confidence: N/A",
+                self.styles['Normal']
+            ))
+            story.append(Paragraph(
+                f"Exit Match Score: {result.exit_match_score:.4f}" if result.exit_match_score is not None else "Exit Match Score: N/A",
+                self.styles['Normal']
+            ))
+            # Include guard confidence if present
+            try:
+                from database.models import AnalysisResult as AR
+                if hasattr(result, 'guard_confidence') and result.guard_confidence is not None:
+                    story.append(Paragraph(f"Guard Confidence: {result.guard_confidence*100:.2f}%", self.styles['Normal']))
+            except Exception:
+                pass
+
+            # Include path reasoning if present
+            try:
+                import json
+                reasoning = result.path_reasoning if isinstance(result.path_reasoning, dict) else json.loads(result.path_reasoning or '{}')
+                if reasoning:
+                    story.append(Spacer(1, 0.05*inch))
+                    story.append(Paragraph("Reasoning:", self.styles['Heading4']))
+                    if 'exit_selection' in reasoning:
+                        story.append(Paragraph(f"- Exit selection: {reasoning.get('exit_selection')}", self.styles['Normal']))
+                    cb = reasoning.get('confidence_breakdown', {})
+                    if cb:
+                        exit_sim = cb.get('exit_similarity')
+                        guard_conf = cb.get('guard_confidence')
+                        device_conf = cb.get('device_attribution_confidence')
+                        weights = cb.get('weights', {})
+                        if exit_sim is not None:
+                            story.append(Paragraph(f"- Exit similarity: {exit_sim*100:.2f}%", self.styles['Normal']))
+                        if guard_conf is not None:
+                            story.append(Paragraph(f"- Guard confidence: {guard_conf*100:.2f}%", self.styles['Normal']))
+                        if device_conf is not None:
+                            story.append(Paragraph(f"- Device attribution: {device_conf*100:.2f}%", self.styles['Normal']))
+                        if weights:
+                            story.append(Paragraph(f"- Weights: {weights}", self.styles['Normal']))
+                    lows = reasoning.get('low_confidence_reasons', [])
+                    if lows:
+                        story.append(Paragraph(f"- Factors lowering confidence: {', '.join(lows)}", self.styles['Normal']))
+            except Exception:
+                pass
+
+            # include device attribution block if present
+            try:
+                if result.side_channel_correlation:
+                    sc = result.side_channel_correlation if isinstance(result.side_channel_correlation, dict) else json.loads(result.side_channel_correlation)
+                    story.append(Spacer(1, 0.05*inch))
+                    story.append(Paragraph("Device Attribution (Side-channel)", self.styles['Heading4']))
+                    for k in ['probable_same_device', 'correlation_score', 'os_fingerprint_match', 'nic_behavior_match', 'timing_correlations_count']:
+                        if k in sc:
+                            story.append(Paragraph(f"- {k.replace('_',' ').title()}: {sc[k]}", self.styles['Normal']))
+            except Exception:
+                pass
+
+            story.append(Spacer(1, 0.15*inch))
         
         # Build PDF
         doc.build(story)
