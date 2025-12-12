@@ -99,8 +99,8 @@ function AnalysisResults() {
             <BarChart data={guardProbData}>
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
+              <YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
+              <Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
               <Legend />
               <Bar dataKey="probability" fill="#3498db" name="Probability %" />
             </BarChart>
@@ -113,8 +113,8 @@ function AnalysisResults() {
             <LineChart data={confidenceData}>
               <CartesianGrid strokeDasharray="3 3" />
               <XAxis dataKey="flow" />
-              <YAxis />
-              <Tooltip />
+              <YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
+              <Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
               <Legend />
               <Line type="monotone" dataKey="confidence" stroke="#3498db" name="Path Confidence %" />
               <Line type="monotone" dataKey="guard_confidence" stroke="#e74c3c" name="Guard Confidence %" />
