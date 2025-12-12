@@ -12,6 +12,8 @@ function FlowViewer() {
   const [analysisResult, setAnalysisResult] = useState(null)
   const [torOnly, setTorOnly] = useState(false)
   const [page, setPage] = useState(0)
+  const [analyzingIds, setAnalyzingIds] = useState(new Set())
+  const [analysisBanner, setAnalysisBanner] = useState(null)
   const pageSize = 20
 
   useEffect(() => {
@@ -33,21 +35,33 @@ function FlowViewer() {
   }
 
   const analyzeFlow = async (flowId) => {
+    if (analyzingIds.has(flowId)) return
+    const next = new Set(analyzingIds)
+    next.add(flowId)
+    setAnalyzingIds(next)
+    setAnalysisBanner({ type: 'info', message: 'Analyzing flow…' })
     try {
       const response = await axios.post(`${API_BASE}/analyze-flow/${flowId}`)
       const data = response.data
       
       if (data.success) {
-        // Fetch the analysis result to display
         await fetchAnalysisResult(flowId)
-        alert(`Analysis complete!\n\nExit Node: ${data.exit_fingerprint?.substring(0, 16)}...\nGuard Node: ${data.guard_fingerprint?.substring(0, 16) || 'N/A'}...\nConfidence: ${(data.confidence * 100).toFixed(1)}%\nExit Match Score: ${data.exit_match_score?.toFixed(3) || 'N/A'}\n\nView full results below or in Analysis Results page.`)
+        setAnalysisBanner({
+          type: 'success',
+          message: `Analysis complete • Confidence ${(data.confidence * 100).toFixed(1)}% • Exit match ${data.exit_match_score?.toFixed(3) || 'N/A'}`
+        })
         fetchFlows()
       } else {
-        alert(data.message || 'Analysis failed')
+        setAnalysisBanner({ type: 'error', message: data.message || 'Analysis failed' })
       }
     } catch (error) {
       const errorMsg = error.response?.data?.detail || error.response?.data?.message || error.message
-      alert('Error analyzing flow: ' + errorMsg)
+      setAnalysisBanner({ type: 'error', message: 'Error analyzing flow: ' + errorMsg })
+    } finally {
+      const cleared = new Set(analyzingIds)
+      cleared.delete(flowId)
+      setAnalyzingIds(cleared)
+      setTimeout(() => setAnalysisBanner(null), 4000)
     }
   }
 
@@ -106,6 +120,14 @@ function FlowViewer() {
     <div className="flow-viewer">
       <div className="container">
         <h1>Flow Viewer</h1>
+        {analysisBanner && (
+          <div className={`banner ${analysisBanner.type}`}>
+            <div className="banner-content">
+              <div className="spinner" />
+              <span>{analysisBanner.message}</span>
+            </div>
+          </div>
+        )}
 
         <div className="card">
           <div className="filters">
@@ -185,12 +207,18 @@ function FlowViewer() {
                   <td>
                     <button
                       className="btn btn-primary btn-sm"
+                      disabled={analyzingIds.has(flow.id)}
                       onClick={(e) => {
                         e.stopPropagation()
                         analyzeFlow(flow.id)
                       }}
                     >
-                      Analyze
+                      {analyzingIds.has(flow.id) ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                          <span className="spinner spinner-inline" />
+                          Analyzing…
+                        </span>
+                      ) : 'Analyze'}
                     </button>
                   </td>
                 </tr>
@@ -244,25 +272,27 @@ function FlowViewer() {
             </div>
 
             {analysisResult && (
-              <div className="flow-details" style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px solid #ddd' }}>
+              <div className="flow-details" style={{ marginTop: '20px', paddingTop: '20px', borderTop: '1px solid var(--border-color)' }}>
                 <h3>Analysis Results</h3>
                 <div className="detail-row">
-                  <strong>Exit Node:</strong> {analysisResult.exit_fingerprint ? analysisResult.exit_fingerprint.substring(0, 16) + '...' : 'N/A'}
-                </div>
-                <div className="detail-row">
-                  <strong>Guard Node:</strong> {analysisResult.guard_fingerprint ? analysisResult.guard_fingerprint.substring(0, 16) + '...' : 'N/A'}
-                </div>
-                <div className="detail-row">
-                  <strong>Middle Node:</strong> {analysisResult.middle_fingerprint ? analysisResult.middle_fingerprint.substring(0, 16) + '...' : 'N/A'}
-                </div>
-                <div className="detail-row">
-                  <strong>Path Confidence:</strong> {analysisResult.path_confidence !== null ? (analysisResult.path_confidence * 100).toFixed(1) + '%' : 'N/A'}
-                </div>
-                <div className="detail-row">
-                  <strong>Guard Confidence:</strong> {analysisResult.guard_confidence !== null ? (analysisResult.guard_confidence * 100).toFixed(1) + '%' : 'N/A'}
-                </div>
-                <div className="detail-row">
-                  <strong>Exit Match Score:</strong> {analysisResult.exit_match_score !== null ? analysisResult.exit_match_score.toFixed(3) : 'N/A'}
+                  <div className="result-summary">
+                    <div className="summary-row">
+                      <span>Path Confidence</span>
+                      <div className="bar"><div className="bar-fill" style={{ width: `${(analysisResult.path_confidence || 0) * 100}%` }} /></div>
+                      <span className="value">{analysisResult.path_confidence !== null ? (analysisResult.path_confidence * 100).toFixed(1) + '%' : 'N/A'}</span>
+                    </div>
+                    <div className="summary-row">
+                      <span>Guard Confidence</span>
+                      <div className="bar"><div className="bar-fill alt" style={{ width: `${(analysisResult.guard_confidence || 0) * 100}%` }} /></div>
+                      <span className="value">{analysisResult.guard_confidence !== null ? (analysisResult.guard_confidence * 100).toFixed(1) + '%' : 'N/A'}</span>
+                    </div>
+                    <div className="summary-kv">
+                      <div><strong>Exit Node:</strong> {analysisResult.exit_fingerprint ? analysisResult.exit_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
+                      <div><strong>Guard Node:</strong> {analysisResult.guard_fingerprint ? analysisResult.guard_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
+                      <div><strong>Middle Node:</strong> {analysisResult.middle_fingerprint ? analysisResult.middle_fingerprint.substring(0, 16) + '...' : 'N/A'}</div>
+                      <div><strong>Exit Match Score:</strong> {analysisResult.exit_match_score !== null ? analysisResult.exit_match_score.toFixed(3) : 'N/A'}</div>
+                    </div>
+                  </div>
                 </div>
                 {analysisResult.device_attribution_confidence !== null && analysisResult.device_attribution_confidence !== undefined && (
                   <>
