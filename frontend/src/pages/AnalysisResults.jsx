@@ -214,49 +214,6 @@ function AnalysisResults() {
                 </div>
               </div>
             </div>
-            <div className="path-visualization">
-              <div className="path-node guard">
-                <h3>Guard Node</h3>
-                {selectedResult.path.guard ? (
-                  <div>
-                    <p><strong>ID:</strong> {selectedResult.path.guard.id}</p>
-                    <p><strong>IP:</strong> {selectedResult.path.guard.ip_address}</p>
-                    <p><strong>Country:</strong> {selectedResult.path.guard.country || 'Unknown'}</p>
-                    <p><strong>Bandwidth:</strong> {(selectedResult.path.guard.bandwidth || 0).toLocaleString()} B/s</p>
-                  </div>
-                ) : (
-                  <p>Not identified</p>
-                )}
-              </div>
-              <div className="path-arrow">→</div>
-              <div className="path-node middle">
-                <h3>Middle Node</h3>
-                {selectedResult.path.middle ? (
-                  <div>
-                    <p><strong>ID:</strong> {selectedResult.path.middle.id}</p>
-                    <p><strong>IP:</strong> {selectedResult.path.middle.ip_address}</p>
-                    <p><strong>Country:</strong> {selectedResult.path.middle.country || 'Unknown'}</p>
-                    <p><strong>Bandwidth:</strong> {(selectedResult.path.middle.bandwidth || 0).toLocaleString()} B/s</p>
-                  </div>
-                ) : (
-                  <p>Not identified</p>
-                )}
-              </div>
-              <div className="path-arrow">→</div>
-              <div className="path-node exit">
-                <h3>Exit Node</h3>
-                {selectedResult.path.exit ? (
-                  <div>
-                    <p><strong>ID:</strong> {selectedResult.path.exit.id}</p>
-                    <p><strong>IP:</strong> {selectedResult.path.exit.ip_address}</p>
-                    <p><strong>Country:</strong> {selectedResult.path.exit.country || 'Unknown'}</p>
-                    <p><strong>Bandwidth:</strong> {(selectedResult.path.exit.bandwidth || 0).toLocaleString()} B/s</p>
-                  </div>
-                ) : (
-                  <p>Not identified</p>
-                )}
-              </div>
-            </div>
             <div className="path-confidence">
               <p><strong>Overall Confidence:</strong> {(selectedResult.confidence * 100).toFixed(2)}%</p>
             </div>
