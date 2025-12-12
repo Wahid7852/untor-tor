@@ -175,7 +175,7 @@ function AnalysisResults() {
                   </td>
                   <td>
                     {result.exit_match_score !== null
-                      ? result.exit_match_score.toFixed(3)
+                      ? result.exit_match_score.toFixed(5)
                       : 'N/A'}
                   </td>
                   <td>

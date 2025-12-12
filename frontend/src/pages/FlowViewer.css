@@ -18,6 +18,19 @@
 .table tr.selected {
   background-color: var(--row-selected-bg);
 }
+/* Make FlowViewer tables responsive and avoid ellipsis truncation */
+.flow-viewer .table {
+  table-layout: auto;
+}
+.flow-viewer .table th,
+.flow-viewer .table td {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+.flow-viewer .table td:nth-child(6) {
+  min-width: 180px; /* timestamp column */
+}
 
 .badge {
   padding: 4px 8px;
