@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import axios from 'axios'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import RefreshProgressModal from '../components/RefreshProgressModal'
 import './Dashboard.css'
 
 const API_BASE = '/api/v1'
@@ -15,6 +16,7 @@ function Dashboard() {
   const [interfaces, setInterfaces] = useState([])
   const [selectedInterface, setSelectedInterface] = useState(null)
   const [torStatus, setTorStatus] = useState(null)
+  const [refreshProgress, setRefreshProgress] = useState({ isOpen: false, progress: 0, phase: 'initializing', message: '' })
 
   useEffect(() => {
     fetchStats()
@@ -33,6 +35,31 @@ function Dashboard() {
           total_flows: data.total_flows,
           tor_flows: data.tor_flows
         }))
+        
+        // Update refresh progress if available
+        if (data.refresh_status === 'running' && data.refresh_progress) {
+          const progress = typeof data.refresh_progress === 'string' 
+            ? JSON.parse(data.refresh_progress) 
+            : data.refresh_progress
+          setRefreshProgress(prev => ({
+            ...prev,
+            isOpen: true,
+            progress: progress.percent || 0,
+            phase: progress.phase || 'fetch',
+            message: progress.message || ''
+          }))
+        } else if (data.refresh_status === 'complete') {
+          setRefreshProgress(prev => ({
+            ...prev,
+            progress: 100,
+            phase: 'complete',
+            message: 'Refresh completed successfully!'
+          }))
+          // Close modal after 2 seconds
+          setTimeout(() => {
+            setRefreshProgress(prev => ({ ...prev, isOpen: false }))
+          }, 2000)
+        }
       }
     }
 
@@ -62,7 +89,10 @@ function Dashboard() {
           running: response.data.tor_running,
           message: response.data.tor_message,
           browser_running: response.data.tor_browser_running,
-          socks_port: response.data.tor_socks_port
+          socks_port: response.data.tor_socks_port,
+          tor_installed: response.data.tor_installed,
+          install_message: response.data.install_message,
+          recommendation: response.data.recommendation
         })
       }
     } catch (error) {
@@ -78,6 +108,8 @@ function Dashboard() {
         message: response.data.tor_message,
         browser_running: response.data.tor_browser_running,
         socks_port: response.data.tor_socks_port,
+        tor_installed: response.data.tor_installed,
+        install_message: response.data.install_message,
         recommendation: response.data.recommendation
       })
     } catch (error) {
@@ -285,7 +317,14 @@ function Dashboard() {
   }
 
   if (loading) {
-    return <div className="loading">Loading dashboard...</div>
+    return (
+      <div className="loading">
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+          <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3 }} />
+          Loading dashboard...
+        </div>
+      </div>
+    )
   }
 
   const chartData = [
@@ -329,9 +368,9 @@ function Dashboard() {
           {torStatus && (
             <div style={{ 
               marginBottom: '15px', 
-              padding: '10px', 
-              backgroundColor: torStatus.running ? '#d4edda' : '#f8d7da',
-              border: `1px solid ${torStatus.running ? '#c3e6cb' : '#f5c6cb'}`,
+              padding: '15px', 
+              backgroundColor: torStatus.running ? '#d4edda' : (torStatus.tor_installed === false ? '#fff3cd' : '#f8d7da'),
+              border: `1px solid ${torStatus.running ? '#c3e6cb' : (torStatus.tor_installed === false ? '#ffc107' : '#f5c6cb')}`,
               borderRadius: '4px'
             }}>
               <strong>Tor Status:</strong> {torStatus.running ? '✓ Running' : '✗ Not Running'}
@@ -340,10 +379,44 @@ function Dashboard() {
               {torStatus.recommendation && (
                 <>
                   <br />
-                  <small style={{ color: '#856404' }}>{torStatus.recommendation}</small>
+                  <div style={{ 
+                    marginTop: '10px', 
+                    padding: '10px', 
+                    backgroundColor: torStatus.tor_installed === false ? '#fff3cd' : 'transparent',
+                    borderRadius: '4px',
+                    border: torStatus.tor_installed === false ? '1px solid #ffc107' : 'none'
+                  }}>
+                    <strong style={{ color: torStatus.tor_installed === false ? '#856404' : '#856404' }}>
+                      {torStatus.tor_installed === false ? '⚠️ Tor Not Installed' : '💡 Recommendation'}
+                    </strong>
+                    <br />
+                    <small style={{ color: '#856404' }}>{torStatus.recommendation}</small>
+                    {torStatus.tor_installed === false && (
+                      <>
+                        <br />
+                        <a 
+                          href="https://www.torproject.org/download/" 
+                          target="_blank" 
+                          rel="noopener noreferrer"
+                          style={{
+                            display: 'inline-block',
+                            marginTop: '8px',
+                            padding: '6px 12px',
+                            backgroundColor: '#007bff',
+                            color: 'white',
+                            textDecoration: 'none',
+                            borderRadius: '4px',
+                            fontSize: '0.9em'
+                          }}
+                        >
+                          📥 Download Tor Browser
+                        </a>
+                      </>
+                    )}
+                  </div>
                 </>
               )}
-              {!torStatus.running && (
+              {!torStatus.running && torStatus.tor_installed !== false && (
                 <div style={{ marginTop: '10px' }}>
                   <button
                     className="btn btn-sm btn-info"
@@ -531,6 +604,14 @@ function Dashboard() {
                   button.disabled = true
                   button.textContent = 'Refreshing...'
                   
+                  // Open progress modal
+                  setRefreshProgress({
+                    isOpen: true,
+                    progress: 0,
+                    phase: 'initializing',
+                    message: 'Starting refresh...'
+                  })
+                  
                   const response = await axios.post(`${API_BASE}/refresh-tor-data`, {}, {
                     timeout: 200000 // 3.3 minutes timeout (to match backend 180s + buffer)
                   })
@@ -544,16 +625,30 @@ function Dashboard() {
                   const exits = data.exits || 0
                   const middle = data.middle || 0
                   
-                  alert(`Tor data refreshed successfully!\n\n` +
-                    `Total Relays: ${relayCount}\n` +
-                    `  • Guards: ${guards}\n` +
-                    `  • Exits: ${exits}\n` +
-                    `  • Middle: ${middle}\n\n` +
-                    `You can now view the network map.`)
+                  // Update progress to complete
+                  setRefreshProgress(prev => ({
+                    ...prev,
+                    progress: 100,
+                    phase: 'complete',
+                    message: `Successfully loaded ${relayCount} relays!`
+                  }))
+                  
+                  // Close modal after showing success
+                  setTimeout(() => {
+                    setRefreshProgress(prev => ({ ...prev, isOpen: false }))
+                    alert(`Tor data refreshed successfully!\n\n` +
+                      `Total Relays: ${relayCount}\n` +
+                      `  • Guards: ${guards}\n` +
+                      `  • Exits: ${exits}\n` +
+                      `  • Middle: ${middle}\n\n` +
+                      `You can now view the network map.`)
+                  }, 1500)
+                  
                   fetchStats()
                 } catch (error) {
                   button.disabled = false
                   button.textContent = originalText
+                  setRefreshProgress(prev => ({ ...prev, isOpen: false }))
                   const errorMsg = error.response?.data?.detail || error.message || 'Unknown error'
                   alert(`Error refreshing Tor data:\n\n${errorMsg}\n\nPlease check:\n- Internet connection\n- Onionoo API accessibility\n- Server logs for details`)
                 }
@@ -571,6 +666,14 @@ function Dashboard() {
           </div>
         </div>
       </div>
+      
+      <RefreshProgressModal
+        isOpen={refreshProgress.isOpen}
+        onClose={() => setRefreshProgress(prev => ({ ...prev, isOpen: false }))}
+        progress={refreshProgress.progress}
+        phase={refreshProgress.phase}
+        message={refreshProgress.message}
+      />
     </div>
   )
 }

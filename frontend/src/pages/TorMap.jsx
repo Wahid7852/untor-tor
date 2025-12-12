@@ -7,9 +7,17 @@ const API_BASE = '/api/v1'
 
 function TorMap() {
   const [relays, setRelays] = useState([])
+  const [links, setLinks] = useState([])
   const [loading, setLoading] = useState(true)
+  const [isRefreshing, setIsRefreshing] = useState(false)
   const svgRef = useRef()
   const [selectedType, setSelectedType] = useState('all')
+  const [search, setSearch] = useState('')
+  const [maxNodes, setMaxNodes] = useState(300)
+  // Layout knobs (not exposed in UI)
+  const [chargeStrength] = useState(-50)
+  const [showLabels, setShowLabels] = useState(false)
+  const [totalCounts, setTotalCounts] = useState({ total: 0, guard: 0, exit: 0, middle: 0 })
 
   useEffect(() => {
     fetchRelays()
@@ -23,6 +31,7 @@ function TorMap() {
 
   const fetchRelays = async () => {
     setLoading(true)
+    setIsRefreshing(true)
     try {
       // Try to get map data first (includes all relays)
       try {
@@ -38,24 +47,29 @@ function TorMap() {
               is_guard: node.type === 'guard',
               is_exit: node.type === 'exit',
               bandwidth: node.bandwidth || 1000,
-              country: node.country || 'Unknown'
+              country: node.country || 'Unknown',
+              confidence: node.confidence !== undefined ? node.confidence : 0.7
             }))
             
-            // Filter by selected type
-            let filtered = relayData
-            if (selectedType === 'exit') {
-              filtered = relayData.filter(r => r.is_exit)
-            } else if (selectedType === 'guard') {
-              filtered = relayData.filter(r => r.is_guard)
-            }
-            
+            const total = relayData.length
+            const guards = relayData.filter(r => r.is_guard).length
+            const exits = relayData.filter(r => r.is_exit).length
+            const middle = total - guards - exits
+            setTotalCounts({ total, guard: guards, exit: exits, middle })
+
+            const filtered = applyClientFilters(relayData)
+            const idSet = new Set(filtered.map(n => n.id))
+            const edgeData = Array.isArray(mapResponse.data.edges) ? mapResponse.data.edges.filter(e => idSet.has(e.source) && idSet.has(e.target)) : []
             setRelays(filtered)
+            setLinks(edgeData)
             setLoading(false)
+            setIsRefreshing(false)
             return
           } else if (mapResponse.data.message) {
             // Show message if no relays found
             console.warn(mapResponse.data.message)
             setRelays([])
+            setLinks([])
             setLoading(false)
             return
           }
@@ -70,20 +84,47 @@ function TorMap() {
       if (selectedType === 'guard') params.is_guard = true
 
       const response = await axios.get(`${API_BASE}/relays`, { params })
-      setRelays(response.data.relays || [])
+      const relayData = response.data.relays || []
+      const total = relayData.length
+      const guards = relayData.filter(r => r.is_guard).length
+      const exits = relayData.filter(r => r.is_exit).length
+      const middle = total - guards - exits
+      setTotalCounts({ total, guard: guards, exit: exits, middle })
+
+      const filtered = applyClientFilters(relayData)
+      setRelays(filtered)
     } catch (error) {
       console.error('Error fetching relays:', error)
       setRelays([])
     } finally {
       setLoading(false)
+      setIsRefreshing(false)
     }
+  }
+
+  const applyClientFilters = (data) => {
+    let filtered = [...data]
+    if (selectedType === 'exit') filtered = filtered.filter(r => r.is_exit)
+    if (selectedType === 'guard') filtered = filtered.filter(r => r.is_guard)
+    if (search.trim()) {
+      const term = search.toLowerCase()
+      filtered = filtered.filter(r =>
+        (r.nickname && r.nickname.toLowerCase().includes(term)) ||
+        (r.ip_address && r.ip_address.toLowerCase().includes(term)) ||
+        (r.id && r.id.toLowerCase().includes(term))
+      )
+    }
+    // sort by bandwidth desc, fallback id
+    filtered.sort((a, b) => (b.bandwidth || 0) - (a.bandwidth || 0))
+    return filtered.slice(0, maxNodes)
   }
 
   const drawMap = () => {
     if (!svgRef.current) return
 
-    const width = 1200
-    const height = 800
+    const container = svgRef.current.parentElement
+    const width = container ? container.clientWidth : 1200
+    const height = 720
     const margin = { top: 20, right: 20, bottom: 20, left: 20 }
 
     // Clear previous
@@ -96,16 +137,45 @@ function TorMap() {
     const g = svg.append('g')
       .attr('transform', `translate(${margin.left},${margin.top})`)
 
+    // Zoom & pan
+    const zoom = d3.zoom()
+      .scaleExtent([0.4, 5])
+      .on('zoom', (event) => {
+        g.attr('transform', event.transform)
+      })
+    svg.call(zoom)
+
     // Create force simulation
     const simulation = d3.forceSimulation(relays)
-      .force('charge', d3.forceManyBody().strength(-300))
+      .force('charge', d3.forceManyBody().strength(chargeStrength))
       .force('center', d3.forceCenter(width / 2, height / 2))
-      .force('collision', d3.forceCollide().radius(5))
+      .force('collision', d3.forceCollide().radius(d => {
+        const base = Math.sqrt((d.bandwidth || 1000) / 1000) * 5.0
+        const r = Math.max(7, Math.min(base, 30))
+        return r * 0.85
+      }))
+      .force('x', d3.forceX(width / 2).strength(0.045))
+      .force('y', d3.forceY(height / 2).strength(0.045))
+      .force('link', d3.forceLink(links).id(d => d.id).distance(28).strength(d => (d.confidence || 0.7) * 0.45))
 
     // Color scale
     const colorScale = d3.scaleOrdinal()
       .domain(['guard', 'exit', 'middle'])
       .range(['#3498db', '#e74c3c', '#27ae60'])
+
+    const linkColor = d3.scaleOrdinal()
+      .domain(['family', 'analysis'])
+      .range(['#7f8c8d', '#6c8efb'])
+
+    const link = g.append('g')
+      .attr('stroke-linecap', 'round')
+      .selectAll('line')
+      .data(links)
+      .enter()
+      .append('line')
+      .attr('stroke', d => linkColor(d.type || 'analysis'))
+      .attr('stroke-width', d => 0.8 + ((d.confidence || 0.6) * 2.2))
+      .attr('opacity', 0.5)
 
     // Create nodes
     const node = g.append('g')
@@ -113,17 +183,20 @@ function TorMap() {
       .data(relays)
       .enter()
       .append('circle')
-      .attr('r', d => Math.sqrt((d.bandwidth || 1000) / 1000) * 3)
+      .attr('r', d => {
+        const base = Math.sqrt((d.bandwidth || 1000) / 1000) * 5.0
+        return Math.max(7, Math.min(base, 30))
+      })
       .attr('fill', d => {
         if (d.is_guard) return colorScale('guard')
         if (d.is_exit) return colorScale('exit')
         return colorScale('middle')
       })
       .attr('stroke', '#fff')
-      .attr('stroke-width', 2)
+      .attr('stroke-width', d => 1.5 + ((d.confidence || 0.7) * 1.5))
       .call(drag(simulation))
 
-    // Add labels
+    // Add labels (toggle)
     const label = g.append('g')
       .selectAll('text')
       .data(relays)
@@ -133,6 +206,7 @@ function TorMap() {
       .attr('font-size', 10)
       .attr('dx', 8)
       .attr('dy', 4)
+      .attr('opacity', showLabels ? 1 : 0)
 
     // Tooltip
     const tooltip = d3.select('body').append('div')
@@ -146,7 +220,8 @@ function TorMap() {
         IP: ${d.ip_address}<br/>
         Type: ${d.is_guard ? 'Guard' : d.is_exit ? 'Exit' : 'Middle'}<br/>
         Bandwidth: ${(d.bandwidth || 0).toLocaleString()} B/s<br/>
-        Country: ${d.country || 'Unknown'}
+        Country: ${d.country || 'Unknown'}<br/>
+        Confidence: ${((d.confidence || 0.7) * 100).toFixed(1)}%
       `)
         .style('left', (event.pageX + 10) + 'px')
         .style('top', (event.pageY - 28) + 'px')
@@ -158,6 +233,12 @@ function TorMap() {
 
     // Update positions on tick
     simulation.on('tick', () => {
+      link
+        .attr('x1', d => d.source.x)
+        .attr('y1', d => d.source.y)
+        .attr('x2', d => d.target.x)
+        .attr('y2', d => d.target.y)
+
       node
         .attr('cx', d => d.x)
         .attr('cy', d => d.y)
@@ -193,13 +274,21 @@ function TorMap() {
   }
 
   if (loading) {
-    return <div className="loading">Loading Tor network map...</div>
+    return (
+      <div className="loading">
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
+          <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3 }} />
+          Loading Tor network map...
+        </div>
+      </div>
+    )
   }
 
   return (
     <div className="tor-map">
       <div className="container">
         <h1>Tor Network Map</h1>
+        <p className="subtitle">Explore Tor relays with filters, search, and zoom/pan.</p>
 
         {relays.length === 0 && !loading && (
           <div className="card" style={{ marginBottom: '20px', padding: '20px', backgroundColor: '#fff3cd', border: '1px solid #ffc107' }}>
@@ -220,17 +309,49 @@ function TorMap() {
 
         <div className="card">
           <div className="map-controls">
-            <label>
-              Filter by type:
-              <select value={selectedType} onChange={(e) => setSelectedType(e.target.value)}>
-                <option value="all">All Relays</option>
-                <option value="guard">Guards Only</option>
-                <option value="exit">Exits Only</option>
-              </select>
-            </label>
-            <button className="btn btn-primary" onClick={fetchRelays}>
-              Refresh
-            </button>
+            <div className="control-group">
+              <label>
+                Filter by type
+                <select value={selectedType} onChange={(e) => setSelectedType(e.target.value)}>
+                  <option value="all">All Relays</option>
+                  <option value="guard">Guards Only</option>
+                  <option value="exit">Exits Only</option>
+                </select>
+              </label>
+              <label>
+                Search (name/IP/fingerprint)
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="e.g. guard, 1.2.3.4, fingerprint"
+                />
+              </label>
+              <label>
+                Max nodes: {maxNodes}
+                <input
+                  type="range"
+                  min="50"
+                  max="1000"
+                  step="50"
+                  value={maxNodes}
+                  onChange={(e) => setMaxNodes(Number(e.target.value))}
+                />
+              </label>
+            </div>
+            <div className="control-group">
+              <label className="checkbox inline">
+                <input
+                  type="checkbox"
+                  checked={showLabels}
+                  onChange={(e) => setShowLabels(e.target.checked)}
+                />
+                Show labels
+              </label>
+              <button className="btn btn-primary" onClick={fetchRelays} disabled={isRefreshing}>
+                {isRefreshing ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
           </div>
 
           <div className="map-legend">
@@ -253,10 +374,39 @@ function TorMap() {
           </div>
 
           <div className="map-stats">
-            <p>Total Relays: {relays.length}</p>
-            <p>Guards: {relays.filter(r => r.is_guard).length}</p>
-            <p>Exits: {relays.filter(r => r.is_exit).length}</p>
-            <p>Middle: {relays.filter(r => !r.is_guard && !r.is_exit).length}</p>
+            <div>
+              <div className="stat-label">Visible</div>
+              <div className="stat-value">{relays.length}</div>
+            </div>
+            <div>
+              <div className="stat-label">Guards</div>
+              <div className="stat-value">{relays.filter(r => r.is_guard).length}</div>
+            </div>
+            <div>
+              <div className="stat-label">Exits</div>
+              <div className="stat-value">{relays.filter(r => r.is_exit).length}</div>
+            </div>
+            <div>
+              <div className="stat-label">Middle</div>
+              <div className="stat-value">{relays.filter(r => !r.is_guard && !r.is_exit).length}</div>
+            </div>
+            <div className="stat-divider" />
+            <div>
+              <div className="stat-label muted">Total (all)</div>
+              <div className="stat-value muted">{totalCounts.total}</div>
+            </div>
+            <div>
+              <div className="stat-label muted">Guards (all)</div>
+              <div className="stat-value muted">{totalCounts.guard}</div>
+            </div>
+            <div>
+              <div className="stat-label muted">Exits (all)</div>
+              <div className="stat-value muted">{totalCounts.exit}</div>
+            </div>
+            <div>
+              <div className="stat-label muted">Middle (all)</div>
+              <div className="stat-value muted">{totalCounts.middle}</div>
+            </div>
           </div>
         </div>
       </div>
