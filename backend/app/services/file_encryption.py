@@ -27,7 +27,7 @@ class FileEncryption:
         
         self.cipher = Fernet(self.key)
     
-    def encrypt_file(self, file_path: str, output_path: str = None) -> str:
+    def encrypt_file(self, file_path: str, output_path: str | None = None) -> str:
         """Encrypt a file"""
         if output_path is None:
             output_path = file_path + ".encrypted"
@@ -42,7 +42,7 @@ class FileEncryption:
         
         return output_path
     
-    def decrypt_file(self, encrypted_path: str, output_path: str = None) -> str:
+    def decrypt_file(self, encrypted_path: str, output_path: str | None = None) -> str:
         """Decrypt a file"""
         if output_path is None:
             output_path = encrypted_path.replace(".encrypted", "")
