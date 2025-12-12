@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import axios from 'axios'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
 
 const API_BASE = '/api/v1'
@@ -10,20 +11,32 @@ function AnalysisResults() {
   const [guards, setGuards] = useState([])
   const [loading, setLoading] = useState(true)
   const [selectedResult, setSelectedResult] = useState(null)
+  const [pathLoading, setPathLoading] = useState(false)
+  const location = useLocation()
+  const params = new URLSearchParams(location.search)
+  const flowQuery = params.get('flow_id')
+  const copyToClipboard = async (text) => {
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {}
+  }
 
   useEffect(() => {
     fetchData()
-  }, [])
+  }, [flowQuery])
 
   const fetchData = async () => {
     setLoading(true)
     try {
       const [resultsRes, guardsRes] = await Promise.all([
-        axios.get(`${API_BASE}/analysis-results?limit=100`),
+        axios.get(flowQuery ? `${API_BASE}/analysis-results?flow_id=${flowQuery}` : `${API_BASE}/analysis-results?limit=100`),
         axios.get(`${API_BASE}/guard-estimates?limit=10`)
       ])
       setResults(resultsRes.data.results)
       setGuards(guardsRes.data.guards)
+      if (flowQuery && resultsRes.data.results && resultsRes.data.results.length > 0) {
+        await viewPath(flowQuery)
+      }
     } catch (error) {
       console.error('Error fetching data:', error)
     } finally {
@@ -33,10 +46,14 @@ function AnalysisResults() {
 
   const viewPath = async (flowId) => {
     try {
-      const response = await axios.get(`${API_BASE}/reconstruct-path/${flowId}`)
+      setPathLoading(true)
+      setSelectedResult(null)
+      const response = await axios.get(`${API_BASE}/reconstruct-path/${flowId}?t=${Date.now()}`)
       setSelectedResult(response.data)
     } catch (error) {
       alert('Error fetching path: ' + error.message)
+    } finally {
+      setPathLoading(false)
     }
   }
 
@@ -107,12 +124,13 @@ function AnalysisResults() {
 
         <div className="card">
           <h2>Analysis Results ({results.length})</h2>
+          <div className="table-container">
           <table className="table">
             <thead>
               <tr>
-                <th>Flow ID</th>
-                <th>Exit Node</th>
-                <th>Guard Node</th>
+                <th className="id-col">Flow ID</th>
+                <th className="id-col">Exit Node</th>
+                <th className="id-col">Guard Node</th>
                 <th>Path Confidence</th>
                 <th>Guard Confidence</th>
                 <th>Exit Match Score</th>
@@ -123,9 +141,28 @@ function AnalysisResults() {
             <tbody>
               {results.map(result => (
                 <tr key={result.id}>
-                  <td>{result.flow_id.substring(0, 12)}...</td>
-                  <td>{result.exit_fingerprint ? result.exit_fingerprint.substring(0, 12) + '...' : 'N/A'}</td>
-                  <td>{result.guard_fingerprint ? result.guard_fingerprint.substring(0, 12) + '...' : 'N/A'}</td>
+                  <td>
+                    <div className="cell-id">
+                      <span className="id-chip" title={result.flow_id}>{result.flow_id}</span>
+                      <button className="copy-btn" onClick={() => copyToClipboard(result.flow_id)}>Copy</button>
+                    </div>
+                  </td>
+                  <td>
+                    {result.exit_fingerprint ? (
+                      <div className="cell-id">
+                        <span className="id-chip" title={result.exit_fingerprint}>{result.exit_fingerprint}</span>
+                        <button className="copy-btn" onClick={() => copyToClipboard(result.exit_fingerprint)}>Copy</button>
+                      </div>
+                    ) : 'N/A'}
+                  </td>
+                  <td>
+                    {result.guard_fingerprint ? (
+                      <div className="cell-id">
+                        <span className="id-chip" title={result.guard_fingerprint}>{result.guard_fingerprint}</span>
+                        <button className="copy-btn" onClick={() => copyToClipboard(result.guard_fingerprint)}>Copy</button>
+                      </div>
+                    ) : 'N/A'}
+                  </td>
                   <td>
                     {result.path_confidence !== null
                       ? (result.path_confidence * 100).toFixed(1) + '%'
@@ -169,12 +206,16 @@ function AnalysisResults() {
               ))}
             </tbody>
           </table>
+          </div>
         </div>
 
-        {selectedResult && (
+        {(pathLoading || selectedResult) && (
           <div className="card">
             <h2>Reconstructed Path</h2>
-            <div className="immersive-path">
+            {pathLoading && <div className="loading">Loading path...</div>}
+            {selectedResult && (
+            <>
+            <div className="immersive-path" key={selectedResult.flow_id}>
               <div className="node-3d guard">
                 <div className="node-title">Guard</div>
                 <div className="node-body">
@@ -217,6 +258,37 @@ function AnalysisResults() {
             <div className="path-confidence">
               <p><strong>Overall Confidence:</strong> {(selectedResult.confidence * 100).toFixed(2)}%</p>
             </div>
+            {selectedResult.reasoning && selectedResult.reasoning.confidence_breakdown && (
+              <div className="path-confidence" style={{marginTop: '12px', textAlign: 'left'}}>
+                <div><strong>Confidence Breakdown</strong></div>
+                <div style={{marginTop: '8px'}}>
+                  <div>Exit similarity: {((selectedResult.reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(1)}%</div>
+                  <div>Guard confidence: {((selectedResult.reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(1)}%</div>
+                  <div>
+                    Device attribution: {selectedResult.reasoning.confidence_breakdown.device_attribution_confidence !== null && selectedResult.reasoning.confidence_breakdown.device_attribution_confidence !== undefined
+                      ? ((selectedResult.reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(1) + '%'
+                      : 'N/A'}
+                  </div>
+                  {selectedResult.reasoning.confidence_breakdown.weights && (
+                    <div style={{marginTop: '6px', color: '#666'}}>
+                      Weights: exit {selectedResult.reasoning.confidence_breakdown.weights.exit}, guard {selectedResult.reasoning.confidence_breakdown.weights.guard}, device {selectedResult.reasoning.confidence_breakdown.weights.device_blend}
+                    </div>
+                  )}
+                </div>
+                {Array.isArray(selectedResult.reasoning.low_confidence_reasons) && selectedResult.reasoning.low_confidence_reasons.length > 0 && selectedResult.confidence < 0.5 && (
+                  <div style={{marginTop: '10px'}}>
+                    <div><strong>Why Confidence Is Low</strong></div>
+                    <ul style={{marginTop: '6px'}}>
+                      {selectedResult.reasoning.low_confidence_reasons.map((reason, idx) => (
+                        <li key={idx}>{reason}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+            </>
+            )}
           </div>
         )}
 
