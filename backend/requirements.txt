@@ -7,10 +7,9 @@ pydantic>=2.12.0
 pydantic-settings>=2.6.0
 pydantic[email]>=2.12.0
 scapy==2.5.0
-scikit-learn==1.5.0
+psutil>=5.9.0
 numpy>=1.26.5
 pandas>=2.3.0
-scipy==1.15.0
 fastdtw==0.3.4
 dtaidistance==2.3.13
 aiohttp>=3.10.0
@@ -20,3 +19,5 @@ geoip2==4.7.0
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
 cryptography==41.0.7
+mypy>=1.10.0
+types-requests>=2.31.0.20240406
