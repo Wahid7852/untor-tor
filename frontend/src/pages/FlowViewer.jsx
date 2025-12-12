@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import axios from 'axios'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import { useNavigate } from 'react-router-dom'
 import './FlowViewer.css'
 
 const API_BASE = '/api/v1'
@@ -15,6 +16,7 @@ function FlowViewer() {
   const [analyzingIds, setAnalyzingIds] = useState(new Set())
   const [analysisBanner, setAnalysisBanner] = useState(null)
   const pageSize = 20
+  const navigate = useNavigate()
 
   useEffect(() => {
     fetchFlows()
@@ -51,6 +53,7 @@ function FlowViewer() {
           message: `Analysis complete • Confidence ${(data.confidence * 100).toFixed(1)}% • Exit match ${data.exit_match_score?.toFixed(3) || 'N/A'}`
         })
         fetchFlows()
+        navigate(`/results?flow_id=${flowId}`)
       } else {
         setAnalysisBanner({ type: 'error', message: data.message || 'Analysis failed' })
       }
@@ -206,7 +209,7 @@ function FlowViewer() {
                   </td>
                   <td>
                     <button
-                      className="btn btn-primary btn-sm"
+                      className="btn btn-primary btn-sm btn-stable"
                       disabled={analyzingIds.has(flow.id)}
                       onClick={(e) => {
                         e.stopPropagation()
@@ -219,6 +222,16 @@ function FlowViewer() {
                           Analyzing…
                         </span>
                       ) : 'Analyze'}
+                    </button>
+                    <button
+                      className="btn btn-success btn-sm btn-stable"
+                      style={{ marginLeft: 8 }}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        navigate(`/results?flow_id=${flow.id}`)
+                      }}
+                    >
+                      View Analysis
                     </button>
                   </td>
                 </tr>
@@ -294,6 +307,23 @@ function FlowViewer() {
                     </div>
                   </div>
                 </div>
+                {analysisResult.path_reasoning && analysisResult.path_reasoning.confidence_breakdown && (
+                  <div className="detail-row">
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                      <div><strong>Exit similarity:</strong> {((analysisResult.path_reasoning.confidence_breakdown.exit_similarity || 0) * 100).toFixed(1)}%</div>
+                      <div><strong>Guard confidence:</strong> {((analysisResult.path_reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(1)}%</div>
+                      <div><strong>Device attribution:</strong> {analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== null && analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== undefined ? ((analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(1) + '%' : 'N/A'}</div>
+                    </div>
+                    {Array.isArray(analysisResult.path_reasoning.low_confidence_reasons) && analysisResult.path_reasoning.low_confidence_reasons.length > 0 && (analysisResult.path_confidence || 0) < 0.5 && (
+                      <div style={{ marginTop: 10 }}>
+                        <strong>Why Confidence Is Low:</strong>
+                        <ul style={{ marginTop: 6 }}>
+                          {analysisResult.path_reasoning.low_confidence_reasons.map((r, idx) => <li key={idx}>{r}</li>)}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {analysisResult.device_attribution_confidence !== null && analysisResult.device_attribution_confidence !== undefined && (
                   <>
                     <div className="detail-row">
