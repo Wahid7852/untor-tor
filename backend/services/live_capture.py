@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 import os
 import platform
+import socket
 from config.settings import settings
 
 
@@ -53,6 +54,9 @@ class LiveTorCapture:
         self.tor_packet_count = 0
         self.stop_event = threading.Event()
         self._capture_duration: Optional[float] = None  # Store duration for stop_filter
+        self.last_error: Optional[str] = None
+        self._lock = threading.Lock() # Added for thread-safe access to shared state
+        self._pcap_writer = None
     
     def _is_tor_packet(self, packet: scapy.Packet) -> bool:
         if IP not in packet:
@@ -91,6 +95,11 @@ class LiveTorCapture:
             return  # Stop capturing
         
         self.packet_count += 1
+        try:
+            if self._pcap_writer:
+                self._pcap_writer.write(packet)
+        except Exception:
+            pass
         
         # Check if it's Tor traffic
         if self._is_tor_packet(packet):
@@ -109,7 +118,45 @@ class LiveTorCapture:
                             ip_layer.src == tor_ip.dst or
                             ip_layer.dst == tor_ip.src):
                             self.packets.append(packet)
-                            return
+        return False
+    
+    def _normalize_interface(self, interface: str) -> str:
+        try:
+            if platform.system() == "Windows":
+                try:
+                    from scapy.arch.windows import get_windows_if_list
+                    for info in get_windows_if_list():
+                        guid = info.get("guid")
+                        name = info.get("name")
+                        friendly = info.get("friendly_name") or info.get("description")
+                        if interface in (guid, name, friendly):
+                            return name or interface
+                except Exception:
+                    pass
+                if interface.startswith("{") and interface.endswith("}") and len(interface) == 38:
+                    return "\\Device\\NPF_" + interface
+        except Exception:
+            pass
+        return interface
+    
+    def _interface_exists(self, interface: str) -> bool:
+        try:
+            interfaces = set(scapy.get_if_list())
+            if interface in interfaces:
+                return True
+            if platform.system() == "Windows":
+                try:
+                    from scapy.arch.windows import get_windows_if_list
+                    for info in get_windows_if_list():
+                        guid = info.get("guid")
+                        name = info.get("name")
+                        if interface in (name, guid, f"\\Device\\NPF_{guid}"):
+                            return True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return False
     
     def _capture_loop(self, interface: str, filter_str: Optional[str] = None):
         try:
@@ -120,19 +167,27 @@ class LiveTorCapture:
                 if platform.system() == "Windows":
                     from scapy.config import conf
                     conf.use_pcap = True
-            except Exception:
-                pass
+            except Exception as e:
+                with self._lock:
+                    self.last_error = f"Windows pcap config error: {str(e)}"
             
-            # Verify interface exists
-            available_interfaces = scapy.get_if_list()
+            # Verify interface exists (Windows-aware)
+            if not self._interface_exists(interface):
+                with self._lock:
+                    self.last_error = f"Invalid interface: {interface}"
+                self.stop_event.set()
+                with self._lock:
+                    self.capturing = False
+                return
             
             packet_count_before = self.packet_count
             
             def packet_callback(pkt):
                 try:
                     self._packet_handler(pkt)
-                except Exception:
-                    pass
+                except Exception as e:
+                    with self._lock:
+                        self.last_error = f"Packet handler error: {str(e)}"
             
             start_time = time.time()
             def should_stop(pkt):
@@ -145,18 +200,37 @@ class LiveTorCapture:
                         return True
                 return False
             
-            scapy.sniff(
-                iface=interface,
-                filter=filter_str,
-                prn=packet_callback,
-                stop_filter=should_stop,
-                store=False  # Don't store all packets in memory
-            )
+            print(f"DEBUG: Attempting to sniff on interface: {interface} with filter: {filter_str}")
+            try:
+                scapy.sniff(
+                    iface=interface,
+                    filter=filter_str,
+                    prn=packet_callback,
+                    stop_filter=should_stop,
+                    store=False  # Don't store all packets in memory
+                )
+            except Exception as e:
+                print(f"DEBUG: Sniff failed with filter '{filter_str}' on interface '{interface}': {str(e)}. Retrying without filter...")
+                with self._lock:
+                    self.last_error = f"Sniff failed with filter '{filter_str}': {str(e)}. Retrying without filter..."
+                # Fallback to unfiltered capture
+                scapy.sniff(
+                    iface=interface,
+                    prn=packet_callback,
+                    stop_filter=should_stop,
+                    store=False
+                )
             
-        except PermissionError:
-            self.capturing = False
-        except Exception:
-            self.capturing = False
+        except PermissionError as e:
+            print(f"DEBUG: Permission denied: {str(e)}. Run as Administrator (Windows) or with sudo/CAP_NET_RAW (Linux)")
+            with self._lock:
+                self.last_error = f"Permission denied: {str(e)}. Run as Administrator (Windows) or with sudo/CAP_NET_RAW (Linux)"
+                self.capturing = False
+        except Exception as e:
+            print(f"DEBUG: Capture loop error: {str(e)}")
+            with self._lock:
+                self.last_error = f"Capture loop error: {str(e)}"
+                self.capturing = False
     
     def start_capture(
         self, 
@@ -165,22 +239,33 @@ class LiveTorCapture:
         output_path: Optional[str] = None,
         filter_str: Optional[str] = None
     ) -> str:
-        duration = 60
+        print(f"DEBUG: Starting capture with interface={interface}, duration={duration}, output_path={output_path}, filter_str={filter_str}")
         if self.capturing:
             raise RuntimeError("Capture already in progress")
         
         if not interface:
-            interfaces = scapy.get_if_list()
+            interfaces_data = self.get_available_interfaces()
+            interfaces = [iface["scapy_name"] for iface in interfaces_data]
             preferred = ['eth0', 'wlan0', 'enp0s3', 'ens33', 'eth1', 'Ethernet', 'Wi-Fi', 'Ethernet 2', 'WLAN', 'Local Area Connection']
-            for pref in preferred:
-                if pref in interfaces:
-                    interface = pref
-                    break
-            if not interface:
-                interface = interfaces[0] if interfaces else None
             
-            if not interface:
+            selected_interface = None
+            for pref in preferred:
+                for iface_data in interfaces_data:
+                    if iface_data["friendly_name"] == pref or iface_data["scapy_name"] == pref:
+                        selected_interface = iface_data["scapy_name"]
+                        break
+                if selected_interface:
+                    break
+            
+            if not selected_interface and interfaces:
+                selected_interface = interfaces[0]
+            
+            if not selected_interface:
+                print("DEBUG: No network interface found")
                 raise RuntimeError("No network interface found")
+            interface = selected_interface
+        
+        interface = self._normalize_interface(interface)
         
         if not output_path:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -189,15 +274,30 @@ class LiveTorCapture:
                 f"live_capture_{timestamp}.pcap"
             )
         
-        self.output_path = output_path
-        self.capturing = True
-        self.packets = []
-        self.packet_count = 0
-        self.tor_packet_count = 0
-        self.capture_start_time = time.time()
-        self._capture_duration = float(duration) if duration > 0 else None
-        self.stop_event.clear()
+        with self._lock:
+            self.output_path = output_path
+            self.capturing = True
+            self.packets = []
+            self.packet_count = 0
+            self.tor_packet_count = 0
+            self.capture_start_time = time.time()
+            self._capture_duration = float(duration) if duration > 0 else None
+            self.stop_event.clear()
+            self.last_error = None
         
+        try:
+            output_dir = os.path.dirname(self.output_path)
+            if output_dir and not os.path.exists(output_dir):
+                os.makedirs(output_dir, exist_ok=True)
+            if not os.path.isabs(self.output_path):
+                self.output_path = os.path.abspath(self.output_path)
+            from scapy.utils import PcapWriter
+            self._pcap_writer = PcapWriter(self.output_path, append=False, sync=True)
+        except Exception as e:
+            with self._lock:
+                self.last_error = f"PcapWriter init error: {str(e)}"
+        
+        print(f"DEBUG: Initializing capture thread for interface {interface}")
         self.capture_thread = threading.Thread(
             target=self._capture_loop,
             args=(interface, filter_str),
@@ -208,16 +308,15 @@ class LiveTorCapture:
         time.sleep(0.5)
         
         if not self.capture_thread.is_alive() and self.capturing:
+            print("DEBUG: Capture thread not alive after 0.5s, setting capturing to False")
             self.capturing = False
         
         if duration > 0:
+            print(f"DEBUG: Starting duration thread for {duration} seconds")
             def stop_after_duration():
                 time.sleep(duration)
-                if self.capturing:
-                    self.stop_event.set()
-                    time.sleep(0.5)
-                    if self.capturing:
-                        self.stop_capture()
+                self.stop_event.set()
+                self.stop_capture()
             
             duration_thread = threading.Thread(target=stop_after_duration, daemon=False)
             duration_thread.start()
@@ -225,84 +324,195 @@ class LiveTorCapture:
         return output_path
     
     def stop_capture(self) -> Optional[str]:
-        if not self.capturing:
-            return None
-        
+        print("DEBUG: stop_capture called")
         self.stop_event.set()
-        self.capturing = False
+        with self._lock:
+            self.capturing = False
         
         if self.capture_thread and self.capture_thread.is_alive():
+            print("DEBUG: Joining capture thread")
             self.capture_thread.join(timeout=5)
         
-        if self.packets and self.output_path:
-            try:
-                output_dir = os.path.dirname(self.output_path)
-                if output_dir and not os.path.exists(output_dir):
-                    os.makedirs(output_dir, exist_ok=True)
-                
-                if not os.path.isabs(self.output_path):
-                    self.output_path = os.path.abspath(self.output_path)
-                
-                scapy.wrpcap(self.output_path, self.packets)
-                
-                if os.path.exists(self.output_path):
-                    return self.output_path
-                else:
-                    return None
-            except Exception:
-                return None
+        try:
+            if self._pcap_writer:
+                try:
+                    self._pcap_writer.close()
+                except Exception:
+                    pass
+                self._pcap_writer = None
+        except Exception:
+            pass
         
-        return None
+        if self.output_path and os.path.exists(self.output_path):
+            print(f"DEBUG: PCAP available at {self.output_path}")
+            return self.output_path
+        else:
+            print("DEBUG: No output file found")
+            return None
     
     def get_status(self) -> dict:
         duration = 0.0
         if self.capture_start_time:
             duration = float(time.time() - self.capture_start_time)
         
-        return {
+        status = {
             "capturing": self.capturing,
             "duration": duration,
             "packet_count": self.packet_count,
             "tor_packet_count": self.tor_packet_count,
-            "output_path": self.output_path
+            "output_path": self.output_path,
+            "error": self.last_error
         }
+        print(f"DEBUG: get_status called, returning: {status}")
+        return status
     
-    def get_available_interfaces(self) -> List[str]:
+    def get_available_interfaces(self) -> List[dict]:
         """Get list of available network interfaces with friendly names on Windows"""
         try:
             import platform
             if platform.system() == "Windows":
-                # On Windows, get friendly names using psutil
                 try:
+                    try:
+                        from scapy.arch.windows import get_windows_if_list
+                        import psutil
+                        win_list = get_windows_if_list()
+                        stats = psutil.net_if_stats()
+                        addrs = psutil.net_if_addrs()
+                        def _ipv4_for(name) -> Optional[str]:
+                            try:
+                                if name in addrs:
+                                    for a in addrs[name]:
+                                        if a.family == socket.AF_INET and a.address:
+                                            return a.address
+                            except Exception:
+                                return None
+                            return None
+                        mac_map = {}
+                        try:
+                            for n, addr_list in addrs.items():
+                                for a in addr_list:
+                                    addr_str = getattr(a, "address", "") or ""
+                                    if ":" in addr_str or "-" in addr_str:
+                                        m = addr_str.lower().replace("-", ":")
+                                        mac_map[n] = m
+                                        break
+                        except Exception:
+                            pass
+                        filtered = []
+                        for info in win_list:
+                            name = info.get("name") or info.get("guid")
+                            friendly = info.get("friendly_name") or info.get("description")
+                            win_mac = (info.get("mac") or "").lower().replace("-", ":")
+                            if not friendly:
+                                try:
+                                    for n, m in mac_map.items():
+                                        if win_mac and m == win_mac:
+                                            friendly = n
+                                            break
+                                except Exception:
+                                    pass
+                            if not friendly:
+                                friendly = name
+                            # Exclude virtual/loopback adapters
+                            text = (friendly or "") + " " + (name or "")
+                            exclude_words = ["Loopback", "Npcap", "Virtual", "VMware", "Hyper-V", "Bluetooth", "Teredo"]
+                            if any(w.lower() in text.lower() for w in exclude_words):
+                                continue
+                            # Require interface up and IPv4 address if available
+                            is_up = True
+                            if name in stats:
+                                is_up = stats[name].isup
+                            has_ipv4 = bool(_ipv4_for(friendly) or _ipv4_for(name))
+                            if not is_up:
+                                continue
+                            # Build scapy_name preference
+                            scapy_name = name
+                            ip = _ipv4_for(friendly) or _ipv4_for(name)
+                            display = f"{friendly} ({ip})" if ip else friendly
+                            filtered.append({"friendly_name": display, "scapy_name": scapy_name})
+                        if filtered:
+                            return filtered
+                    except Exception:
+                        pass
                     import psutil
-                    interfaces = []
-                    interface_stats = psutil.net_if_stats()
-                    for interface_name, addrs in psutil.net_if_addrs().items():
-                        # Filter out loopback and invalid interfaces
-                        # Also check if interface is up
-                        if interface_name and not interface_name.startswith("Loopback"):
-                            # Check if interface is up (has stats and is up)
-                            is_up = False
-                            if interface_name in interface_stats:
-                                is_up = interface_stats[interface_name].isup
-                            # Include interface if it's up or if we can't determine status
-                            if is_up or interface_name not in interface_stats:
-                                interfaces.append(interface_name)
-                    # If we got interfaces from psutil, return them
-                    if interfaces:
-                        return interfaces
-                    # Otherwise fallback to scapy
-                    return scapy.get_if_list()
+                    # Get Scapy's internal interface list (raw names)
+                    scapy_interfaces = scapy.get_if_list()
+                    # Get psutil's interface addresses for friendly names
+                    psutil_if_addrs = psutil.net_if_addrs()
+                    
+                    interfaces_map = {}
+                    for scapy_iface in scapy_interfaces:
+                        # Try to find a friendly name for the scapy_iface
+                        friendly_name = scapy_iface
+                        for psutil_name, addrs in psutil_if_addrs.items():
+                            # Heuristic: check if scapy_iface contains psutil_name or vice-versa
+                            # This is a bit fragile, but often works for common cases
+                            if psutil_name in scapy_iface or scapy_iface in psutil_name:
+                                friendly_name = psutil_name
+                                break
+                        interfaces_map[friendly_name] = scapy_iface
+                    
+                    result_interfaces = []
+                    for friendly, scapy_raw in interfaces_map.items():
+                        # Try to get IP address for more context
+                        ip_address = None
+                        for psutil_name, addrs in psutil_if_addrs.items():
+                            if psutil_name == friendly:
+                                for snicaddr in addrs:
+                                    if snicaddr.family == socket.AF_INET: # IPv4 address
+                                        ip_address = snicaddr.address
+                                        break
+                                if ip_address:
+                                    break
+                        
+                        display_name = friendly
+                        if ip_address:
+                            display_name = f"{friendly} ({ip_address})"
+                        
+                        # Filter out loopbacks and virtuals
+                        exclude_words = ["Loopback", "Npcap", "Virtual", "VMware", "Hyper-V", "Bluetooth", "Teredo"]
+                        text = display_name + " " + scapy_raw
+                        if any(w.lower() in text.lower() for w in exclude_words):
+                            continue
+                        result_interfaces.append({"friendly_name": display_name, "scapy_name": scapy_raw})
+                    
+                    if result_interfaces:
+                        return result_interfaces
+                    else:
+                        # Fallback if no mapping found
+                        return [
+                            {"friendly_name": iface, "scapy_name": iface} 
+                            for iface in scapy.get_if_list()
+                        ]
                 except ImportError:
-                    # Fallback to scapy if psutil not available
                     print("Warning: psutil not installed. Install it with 'pip install psutil' for better Windows interface names.")
-                    return scapy.get_if_list()
+                    return [
+                        {"friendly_name": iface, "scapy_name": iface} 
+                        for iface in scapy.get_if_list()
+                    ]
                 except Exception as e:
                     print(f"Warning: Error getting interfaces with psutil: {e}. Falling back to scapy.")
-                    return scapy.get_if_list()
+                    return [
+                        {"friendly_name": iface, "scapy_name": iface} 
+                        for iface in scapy.get_if_list()
+                    ]
             else:
-                # On Linux/Mac, use scapy directly
-                return scapy.get_if_list()
+                # On Linux/Mac, use scapy directly and try to add IP if possible
+                import socket
+                all_interfaces = []
+                for iface in scapy.get_if_list():
+                    display_name = iface
+                    try:
+                        # Get IP address for the interface
+                        ip_address = socket.gethostbyname(iface)
+                        display_name = f"{iface} ({ip_address})"
+                    except socket.gaierror:
+                        # If no IP is found, just use the interface name
+                        pass
+                    except Exception as e:
+                        print(f"Warning: Could not get IP for interface {iface}: {e}")
+                    all_interfaces.append({"friendly_name": display_name, "scapy_name": iface})
+                return all_interfaces
         except Exception as e:
             print(f"Error getting network interfaces: {e}")
             return []
