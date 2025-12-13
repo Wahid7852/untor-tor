@@ -1109,7 +1109,7 @@ async def get_live_capture_status():
 
 
 @router.get("/network-interfaces")
-async def get_network_interfaces():
+async def get_network_interfaces(request: Request = None):
     """Get list of available network interfaces"""
     try:
         live_capture = get_live_capture()
@@ -1121,8 +1121,7 @@ async def get_network_interfaces():
         tor_browser_running = check_tor_browser_running()
         tor_port = get_tor_socks_port()
         tor_installed, install_msg = check_tor_installed()
-        
-        return {
+        payload = {
             "interfaces": interfaces,
             "count": len(interfaces),
             "tor_running": tor_running,
@@ -1133,6 +1132,18 @@ async def get_network_interfaces():
             "install_message": install_msg,
             "recommendation": "Tor is not installed. Please install Tor Browser from https://www.torproject.org/download/" if not tor_installed else ("Tor is installed but not running. Start Tor Browser to generate traffic." if not tor_running else "Tor is running - you can start capturing")
         }
+        import json, hashlib
+        raw = json.dumps(payload).encode("utf-8")
+        etag = hashlib.md5(raw).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        resp = JSONResponse(content=payload)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=30"
+        from datetime import datetime
+        resp.headers["Last-Modified"] = datetime.utcnow().isoformat()
+        return resp
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error getting interfaces: {str(e)}")
 

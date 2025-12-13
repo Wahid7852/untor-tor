@@ -20,6 +20,7 @@ function TorMap() {
   const [totalCounts, setTotalCounts] = useState({ total: 0, guard: 0, exit: 0, middle: 0 })
   const cacheRef = useRef(new Map())
   const CACHE_TTL_MS = 120000
+  const etagRef = useRef(new Map())
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -55,7 +56,12 @@ function TorMap() {
         const params = { max_nodes: maxNodes }
         if (selectedType && selectedType !== 'all') params.type = selectedType
         if (search && search.trim()) params.q = search.trim()
-        const mapResponse = await axios.get(`${API_BASE}/relays/map`, { params })
+        const et = etagRef.current.get(`map:${JSON.stringify(params)}`)
+        const mapResponse = await axios.get(`${API_BASE}/relays/map`, { 
+          params,
+          headers: et ? { 'If-None-Match': et.etag, 'If-Modified-Since': et.lastModified || '' } : undefined,
+          validateStatus: (s) => (s >= 200 && s < 300) || s === 304
+        })
         if (mapResponse.data) {
           // Check if we have nodes
           if (mapResponse.data.nodes && mapResponse.data.nodes.length > 0) {
@@ -92,11 +98,26 @@ function TorMap() {
                 totals: { total, guard: guards, exit: exits, middle }
               }
             })
+            etagRef.current.set(`map:${JSON.stringify(params)}`, {
+              etag: mapResponse.headers?.etag,
+              lastModified: mapResponse.headers?.['last-modified']
+            })
             if (cacheRef.current.size > 20) {
               const firstKey = cacheRef.current.keys().next().value
               cacheRef.current.delete(firstKey)
             }
             return
+          } else if (mapResponse.status === 304) {
+            const cached2 = cacheRef.current.get(cacheKey)
+            if (cached2) {
+              const { nodes, edges, totals } = cached2.data
+              setTotalCounts(totals)
+              setRelays(nodes)
+              setLinks(edges)
+              setLoading(false)
+              setIsRefreshing(false)
+              return
+            }
           } else if (mapResponse.data.message) {
             // Show message if no relays found
             console.warn(mapResponse.data.message)
@@ -115,8 +136,15 @@ function TorMap() {
       if (selectedType === 'exit') params.is_exit = true
       if (selectedType === 'guard') params.is_guard = true
 
-      const response = await axios.get(`${API_BASE}/relays`, { params })
-      const relayData = response.data.relays || []
+      const et2 = etagRef.current.get(`relays:${JSON.stringify(params)}`)
+      const response = await axios.get(`${API_BASE}/relays`, { 
+        params,
+        headers: et2 ? { 'If-None-Match': et2.etag, 'If-Modified-Since': et2.lastModified || '' } : undefined,
+        validateStatus: (s) => (s >= 200 && s < 300) || s === 304
+      })
+      const relayData = response.status === 304 
+        ? (cacheRef.current.get(cacheKey)?.data?.nodes || [])
+        : (response.data.relays || [])
       const total = relayData.length
       const guards = relayData.filter(r => r.is_guard).length
       const exits = relayData.filter(r => r.is_exit).length
@@ -132,6 +160,10 @@ function TorMap() {
           edges: [],
           totals: { total, guard: guards, exit: exits, middle }
         }
+      })
+      etagRef.current.set(`relays:${JSON.stringify(params)}`, {
+        etag: response.headers?.etag,
+        lastModified: response.headers?.['last-modified']
       })
       if (cacheRef.current.size > 20) {
         const firstKey = cacheRef.current.keys().next().value
