@@ -154,3 +154,9 @@
   text-overflow: clip;
   text-align: center;
 }
+.analysis-results .table.sticky thead th {
+  position: sticky;
+  top: 0;
+  background: var(--card-bg);
+  z-index: 2;
+}

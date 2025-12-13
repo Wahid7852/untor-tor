@@ -11,12 +11,17 @@ function FlowViewer() {
   const [loading, setLoading] = useState(true)
   const [selectedFlow, setSelectedFlow] = useState(null)
   const [analysisResult, setAnalysisResult] = useState(null)
-  const [torOnly, setTorOnly] = useState(false)
+  const [torOnly, setTorOnly] = useState(() => {
+    const v = localStorage.getItem('flows_tor_only')
+    return v ? v === 'true' : false
+  })
   const [page, setPage] = useState(0)
   const [analyzingIds, setAnalyzingIds] = useState(new Set())
   const [analysisBanner, setAnalysisBanner] = useState(null)
   const pageSize = 20
   const navigate = useNavigate()
+  const [sortKey, setSortKey] = useState(null)
+  const [sortDir, setSortDir] = useState('asc')
 
   useEffect(() => {
     fetchFlows()
@@ -119,10 +124,71 @@ function FlowViewer() {
     new Date(a.time) - new Date(b.time)
   )
 
+  const sortedFlows = [...flows].sort((a, b) => {
+    if (!sortKey) return 0
+    const av = a[sortKey] ?? ''
+    const bv = b[sortKey] ?? ''
+    if (typeof av === 'number' && typeof bv === 'number') {
+      return sortDir === 'asc' ? av - bv : bv - av
+    }
+    return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av))
+  })
+  const requestSort = (key) => {
+    if (sortKey === key) {
+      setSortDir(d => (d === 'asc' ? 'desc' : 'asc'))
+    } else {
+      setSortKey(key)
+      setSortDir('asc')
+    }
+  }
+
   return (
     <div className="flow-viewer">
       <div className="container">
         <h1>Flow Viewer</h1>
+        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
+          <button
+            className="btn"
+            onClick={() => {
+              const rows = flows.map(f => ({
+                id: f.id,
+                src_ip: f.src_ip,
+                dst_ip: f.dst_ip,
+                src_port: f.src_port,
+                dst_port: f.dst_port,
+                protocol: f.protocol,
+                start_time: f.start_time,
+                is_tor: f.is_tor,
+                tor_confidence: f.tor_confidence ?? ''
+              }))
+              const header = Object.keys(rows[0] || {})
+              const csv = [header.join(','), ...rows.map(row => header.map(h => row[h]).join(','))].join('\\n')
+              const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement('a')
+              a.href = url
+              a.download = `flows_${Date.now()}.csv`
+              a.click()
+              URL.revokeObjectURL(url)
+            }}
+          >
+            Export CSV
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              const blob = new Blob([JSON.stringify(flows, null, 2)], { type: 'application/json' })
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement('a')
+              a.href = url
+              a.download = `flows_${Date.now()}.json`
+              a.click()
+              URL.revokeObjectURL(url)
+            }}
+          >
+            Export JSON
+          </button>
+        </div>
         {analysisBanner && (
           <div className={`banner ${analysisBanner.type}`}>
             <div className="banner-content">
@@ -141,6 +207,7 @@ function FlowViewer() {
                 onChange={(e) => {
                   setTorOnly(e.target.checked)
                   setPage(0)
+                  localStorage.setItem('flows_tor_only', String(e.target.checked))
                 }}
               />
               Show Tor flows only
@@ -168,22 +235,22 @@ function FlowViewer() {
 
         <div className="card">
           <h2>Flows ({flows.length})</h2>
-          <table className="table">
+          <table className="table sticky">
             <thead>
               <tr>
-                <th>Source IP</th>
-                <th>Dest IP</th>
-                <th>Source Port</th>
-                <th>Dest Port</th>
-                <th>Protocol</th>
-                <th>Start Time</th>
-                <th>Tor</th>
-                <th>Confidence</th>
+                <th onClick={() => requestSort('src_ip')}>Source IP</th>
+                <th onClick={() => requestSort('dst_ip')}>Dest IP</th>
+                <th onClick={() => requestSort('src_port')}>Source Port</th>
+                <th onClick={() => requestSort('dst_port')}>Dest Port</th>
+                <th onClick={() => requestSort('protocol')}>Protocol</th>
+                <th onClick={() => requestSort('start_time')}>Start Time</th>
+                <th onClick={() => requestSort('is_tor')}>Tor</th>
+                <th onClick={() => requestSort('tor_confidence')}>Confidence</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {flows.map(flow => (
+              {sortedFlows.map(flow => (
                 <tr
                   key={flow.id}
                   className={selectedFlow?.id === flow.id ? 'selected' : ''}

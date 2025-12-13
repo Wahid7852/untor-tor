@@ -28,6 +28,12 @@
   overflow: visible;
   text-overflow: clip;
 }
+.table.sticky thead th {
+  position: sticky;
+  top: 0;
+  background: var(--card-bg);
+  z-index: 1;
+}
 .flow-viewer .table td:nth-child(6) {
   min-width: 180px; /* timestamp column */
 }
@@ -127,4 +133,3 @@
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
 }
-

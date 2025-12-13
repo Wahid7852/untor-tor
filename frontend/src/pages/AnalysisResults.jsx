@@ -88,10 +88,70 @@ function AnalysisResults() {
     probability: (g.posterior_probability || 0) * 100
   }))
 
+  const [sortKey, setSortKey] = useState(null)
+  const [sortDir, setSortDir] = useState('asc')
+  const sortedResults = [...results].sort((a, b) => {
+    if (!sortKey) return 0
+    const av = a[sortKey] ?? ''
+    const bv = b[sortKey] ?? ''
+    if (typeof av === 'number' && typeof bv === 'number') {
+      return sortDir === 'asc' ? av - bv : bv - av
+    }
+    return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av))
+  })
+  const requestSort = (key) => {
+    if (sortKey === key) {
+      setSortDir(d => (d === 'asc' ? 'desc' : 'asc'))
+    } else {
+      setSortKey(key)
+      setSortDir('asc')
+    }
+  }
   return (
     <div className="analysis-results">
       <div className="container">
         <h1>Analysis Results</h1>
+        <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
+          <button
+            className="btn"
+            onClick={() => {
+              const rows = results.map(r => ({
+                flow_id: r.flow_id,
+                exit_fingerprint: r.exit_fingerprint || '',
+                guard_fingerprint: r.guard_fingerprint || '',
+                path_confidence: r.path_confidence ?? '',
+                guard_confidence: r.guard_confidence ?? '',
+                exit_match_score: r.exit_match_score ?? '',
+                device_attribution_confidence: r.device_attribution_confidence ?? '',
+              }))
+              const header = Object.keys(rows[0] || {})
+              const csv = [header.join(','), ...rows.map(row => header.map(h => row[h]).join(','))].join('\\n')
+              const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement('a')
+              a.href = url
+              a.download = `analysis_results_${Date.now()}.csv`
+              a.click()
+              URL.revokeObjectURL(url)
+            }}
+          >
+            Export CSV
+          </button>
+          <button
+            className="btn"
+            onClick={() => {
+              const blob = new Blob([JSON.stringify(results, null, 2)], { type: 'application/json' })
+              const url = URL.createObjectURL(blob)
+              const a = document.createElement('a')
+              a.href = url
+              a.download = `analysis_results_${Date.now()}.json`
+              a.click()
+              URL.revokeObjectURL(url)
+            }}
+          >
+            Export JSON
+          </button>
+        </div>
 
         <div className="card">
           <h2>Top Guard Estimates</h2>
@@ -125,21 +185,21 @@ function AnalysisResults() {
         <div className="card">
           <h2>Analysis Results ({results.length})</h2>
           <div className="table-container">
-          <table className="table">
+          <table className="table sticky">
             <thead>
               <tr>
-                <th className="id-col">Flow ID</th>
-                <th className="id-col">Exit Node</th>
-                <th className="id-col">Guard Node</th>
-                <th>Path Confidence</th>
-                <th>Guard Confidence</th>
-                <th>Exit Match Score</th>
+                <th className="id-col" onClick={() => requestSort('flow_id')}>Flow ID</th>
+                <th className="id-col" onClick={() => requestSort('exit_fingerprint')}>Exit Node</th>
+                <th className="id-col" onClick={() => requestSort('guard_fingerprint')}>Guard Node</th>
+                <th onClick={() => requestSort('path_confidence')}>Path Confidence</th>
+                <th onClick={() => requestSort('guard_confidence')}>Guard Confidence</th>
+                <th onClick={() => requestSort('exit_match_score')}>Exit Match Score</th>
                 <th>Device Attribution</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {results.map(result => (
+              {sortedResults.map(result => (
                 <tr key={result.id}>
                   <td>
                     <div className="cell-id">
