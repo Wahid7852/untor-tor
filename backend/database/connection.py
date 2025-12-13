@@ -3,7 +3,7 @@ from sqlalchemy.orm import declarative_base
 from config.settings import settings
 import redis.asyncio as redis
 import asyncio
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 import os
 from pathlib import Path
 from sqlalchemy import text
@@ -101,6 +101,15 @@ async def init_db():
     
     # Check if Redis URL is set (from .env or default)
     redis_url = settings.REDIS_URL.strip() if settings.REDIS_URL else ""
+    if (not redis_url or redis_url == "redis://localhost:6379/0") and getattr(settings, "UPSTASH_REDIS_REST_URL", "") and getattr(settings, "UPSTASH_REDIS_REST_TOKEN", ""):
+        try:
+            rest = settings.UPSTASH_REDIS_REST_URL.strip()
+            parsed_rest = urlparse(rest)
+            host = parsed_rest.hostname or rest.replace("https://", "").replace("http://", "").split("/")[0]
+            token = quote(settings.UPSTASH_REDIS_REST_TOKEN.strip(), safe="")
+            redis_url = f"rediss://default:{token}@{host}:6379"
+        except Exception:
+            pass
     default_redis_url = "redis://localhost:6379/0"
     
     # Only try to connect if Redis URL is explicitly set (not default) or if we want to try default
@@ -118,11 +127,7 @@ async def init_db():
             
             # redis.asyncio automatically handles SSL when using rediss:// URL scheme
             # No need to pass ssl parameters - the URL scheme handles it
-            redis_client = await redis.from_url(
-                redis_url, 
-                decode_responses=True, 
-                socket_connect_timeout=5
-            )
+            redis_client = await redis.from_url(redis_url, decode_responses=True, socket_connect_timeout=5)
             await asyncio.wait_for(redis_client.ping(), timeout=5.0)
             pass
         except asyncio.TimeoutError:
