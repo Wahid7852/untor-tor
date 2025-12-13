@@ -1,4 +1,4 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete
@@ -14,6 +14,7 @@ from services.ml_classifier import TorFlowClassifier
 from services.correlation_engine import CorrelationEngine
 from services.guard_estimator import GuardEstimator
 from services.report_generator import ReportGenerator
+from services.tor_collector import TorCollector
 from database.pcap_storage import store_pcap_path, get_pcap_path_by_flow_id
 from services.live_capture import get_live_capture
 from utils.tor_detector import check_tor_running, get_tor_socks_port, check_tor_browser_running, generate_test_tor_traffic
@@ -26,6 +27,7 @@ ml_classifier = TorFlowClassifier()
 correlation_engine = CorrelationEngine()
 guard_estimator = GuardEstimator()
 report_generator = ReportGenerator()
+tor_collector = TorCollector()
 
 
 @router.post("/upload-pcap")
