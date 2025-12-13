@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     # For Upstash: redis://default:[PASSWORD]@[ENDPOINT]:[PORT]
     # For Redis Cloud: redis://default:[PASSWORD]@[ENDPOINT]:[PORT]
     REDIS_URL: str = "redis://localhost:6379/0"
+    # Optional Upstash REST credentials to auto-derive REDIS_URL when not provided
+    UPSTASH_REDIS_REST_URL: str = ""
+    UPSTASH_REDIS_REST_TOKEN: str = ""
     
     # Cloud Storage (optional)
     # For Supabase Storage or AWS S3
