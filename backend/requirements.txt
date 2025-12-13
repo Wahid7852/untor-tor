@@ -14,7 +14,7 @@ fastdtw==0.3.4
 dtaidistance==2.3.13
 aiohttp>=3.10.0
 reportlab==4.0.7
-python-multipart==0.0.7
+python-multipart==0.0.18
 geoip2==4.7.0
 python-jose[cryptography]==3.5.0
 passlib[bcrypt]==1.7.4
