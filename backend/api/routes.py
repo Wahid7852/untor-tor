@@ -1,5 +1,5 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, WebSocket, WebSocketDisconnect, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete
 from typing import List, Optional
@@ -387,10 +387,12 @@ async def get_relays(
     limit: int = 100,
     is_exit: Optional[bool] = None,
     is_guard: Optional[bool] = None,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
 ):
     """Get Tor relays"""
     from database.connection import redis_client
+    import hashlib
     cache_key = f"tor:relays:list:{skip}:{limit}:{is_exit}:{is_guard}"
     if redis_client:
         try:
@@ -398,7 +400,27 @@ async def get_relays(
             if cached:
                 import json
                 data = json.loads(cached)
-                return data
+                # Compute ETag from cached payload
+                etag = hashlib.md5(cached).hexdigest()
+                inm = request.headers.get("if-none-match") if request else None
+                if inm and inm == etag:
+                    return Response(status_code=304)
+                resp = JSONResponse(content=data)
+                resp.headers["ETag"] = etag
+                resp.headers["Cache-Control"] = "public, max-age=300"
+                # Use last_seen max as Last-Modified if available
+                try:
+                    last_mod = None
+                    rels = data.get("relays", [])
+                    for r in rels:
+                        ts = r.get("last_seen")
+                        if ts and (last_mod is None or ts > last_mod):
+                            last_mod = ts
+                    if last_mod:
+                        resp.headers["Last-Modified"] = last_mod
+                except Exception:
+                    pass
+                return resp
         except Exception:
             pass
     query = select(Relay)
@@ -436,7 +458,26 @@ async def get_relays(
             await redis_client.setex(cache_key, 300, json.dumps(response))
         except Exception:
             pass
-    return response
+    # Add HTTP caching headers
+    import json, hashlib
+    payload = json.dumps(response).encode("utf-8")
+    etag = hashlib.md5(payload).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=response)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=300"
+    try:
+        last_mod_dt = None
+        for r in relays:
+            if r.last_seen and (last_mod_dt is None or r.last_seen > last_mod_dt):
+                last_mod_dt = r.last_seen
+        if last_mod_dt:
+            resp.headers["Last-Modified"] = last_mod_dt.isoformat()
+    except Exception:
+        pass
+    return resp
 
 
 @router.get("/relays/map")
@@ -444,10 +485,12 @@ async def get_relay_map(
     max_nodes: int = 300,
     type: Optional[str] = None,
     q: Optional[str] = None,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
 ):
     """Get Tor network map for visualization - supports params and uses cached data when available"""
     from database.connection import redis_client
+    import hashlib, json
     
     # Build cache key with params
     cache_key = "tor:relay_map"
@@ -458,12 +501,26 @@ async def get_relay_map(
         try:
             cached = await redis_client.get(cache_key)
             if cached:
-                import json
                 cached_data = json.loads(cached)
                 # Only return cached data if it has nodes
                 if cached_data.get("nodes") and len(cached_data["nodes"]) > 0:
                     print(f"Returning cached relay map data for key {cache_key}")
-                    return cached_data
+                    # HTTP caching headers from last refresh time
+                    last_refresh = await redis_client.get("tor:relays:last_refresh")
+                    etag_source = (last_refresh or "") + cache_key
+                    etag = hashlib.md5(etag_source.encode("utf-8")).hexdigest()
+                    inm = request.headers.get("if-none-match") if request else None
+                    ims = request.headers.get("if-modified-since") if request else None
+                    if inm and inm == etag:
+                        return Response(status_code=304)
+                    if ims and last_refresh and ims >= last_refresh:
+                        return Response(status_code=304)
+                    resp = JSONResponse(content=cached_data)
+                    resp.headers["ETag"] = etag
+                    resp.headers["Cache-Control"] = "public, max-age=1800"
+                    if last_refresh:
+                        resp.headers["Last-Modified"] = last_refresh
+                    return resp
         except Exception as e:
             print(f"Error reading cached relay map: {e}")
             pass
@@ -579,14 +636,33 @@ async def get_relay_map(
     # Cache for 30 minutes (1800 seconds)
     if redis_client:
         try:
-            import json
             await redis_client.setex(cache_key, 1800, json.dumps(map_data))
             print(f"Cached relay map with {len(relays)} relays for 30 minutes under key {cache_key}")
         except Exception as e:
             print(f"Error caching relay map: {e}")
             pass
     
-    return map_data
+    # Add HTTP caching headers
+    last_refresh = None
+    if redis_client:
+        try:
+            last_refresh = await redis_client.get("tor:relays:last_refresh")
+        except Exception:
+            pass
+    etag_source = (last_refresh or "") + cache_key
+    etag = hashlib.md5(etag_source.encode("utf-8")).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    ims = request.headers.get("if-modified-since") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    if ims and last_refresh and ims >= last_refresh:
+        return Response(status_code=304)
+    resp = JSONResponse(content=map_data)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=1800"
+    if last_refresh:
+        resp.headers["Last-Modified"] = last_refresh
+    return resp
 
 
 @router.get("/analysis-results")
@@ -594,7 +670,8 @@ async def get_analysis_results(
     flow_id: Optional[str] = None,
     skip: int = 0,
     limit: int = 100,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
 ):
     """Get analysis results"""
     query = select(AnalysisResult)
@@ -607,7 +684,7 @@ async def get_analysis_results(
     result = await db.execute(query)
     results = list(result.scalars().all())
     
-    return {
+    payload = {
         "results": [
             {
                 "id": r.id,
@@ -627,17 +704,37 @@ async def get_analysis_results(
         ],
         "total": len(results)
     }
+    import json, hashlib
+    raw = json.dumps(payload).encode("utf-8")
+    etag = hashlib.md5(raw).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=120"
+    try:
+        last_mod_dt = None
+        for r in results:
+            if r.analysis_timestamp and (last_mod_dt is None or r.analysis_timestamp > last_mod_dt):
+                last_mod_dt = r.analysis_timestamp
+        if last_mod_dt:
+            resp.headers["Last-Modified"] = last_mod_dt.isoformat()
+    except Exception:
+        pass
+    return resp
 
 
 @router.get("/guard-estimates")
 async def get_guard_estimates(
     limit: int = 10,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
 ):
     """Get top guard estimates"""
     top_guards = await guard_estimator.get_top_guards(db, limit)
     
-    return {
+    payload = {
         "guards": [
             {
                 "fingerprint": relay.id,
@@ -650,6 +747,24 @@ async def get_guard_estimates(
             for estimate, relay in top_guards
         ]
     }
+    import json, hashlib
+    raw = json.dumps(payload).encode("utf-8")
+    etag = hashlib.md5(raw).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=120"
+    try:
+        from sqlalchemy import select, func
+        result = await db.execute(select(func.max(GuardEstimate.last_updated)))
+        last_mod_dt = result.scalar()
+        if last_mod_dt:
+            resp.headers["Last-Modified"] = last_mod_dt.isoformat()
+    except Exception:
+        pass
+    return resp
 
 
 @router.get("/reconstruct-path/{flow_id}")

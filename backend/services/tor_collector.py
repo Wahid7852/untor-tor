@@ -719,4 +719,67 @@ class TorCollector:
                 json.dumps(consensus_data)
             )
             print("Cached consensus data in Redis")
+            
+            try:
+                types = [None, "guard", "exit"]
+                max_nodes = 200
+                from sqlalchemy import select, func
+                result_valid_all = await db.execute(select(Relay).where(Relay.is_valid == True))
+                all_relays = list(result_valid_all.scalars().all())
+                for t in types:
+                    if t == "guard":
+                        base = [r for r in all_relays if r.is_guard]
+                    elif t == "exit":
+                        base = [r for r in all_relays if r.is_exit]
+                    else:
+                        base = all_relays
+                    base.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
+                    rel_slice = base[:max_nodes]
+                    nodes = []
+                    for r in rel_slice:
+                        node_type = "middle"
+                        if r.is_guard:
+                            node_type = "guard"
+                        elif r.is_exit:
+                            node_type = "exit"
+                        nodes.append({
+                            "id": r.id,
+                            "label": r.nickname or (r.id[:8] if r.id else ""),
+                            "ip": r.ip_address,
+                            "type": node_type,
+                            "bandwidth": r.bandwidth or 1000,
+                            "country": r.country or "Unknown",
+                            "confidence": 0.7
+                        })
+                    id_set = {n["id"] for n in nodes}
+                    edges = []
+                    seen = set()
+                    from database.models import AnalysisResult
+                    ar_result = await db.execute(
+                        select(AnalysisResult).order_by(AnalysisResult.analysis_timestamp.desc()).limit(500)
+                    )
+                    analysis_list = list(ar_result.scalars().all())
+                    for ar in analysis_list:
+                        src = ar.guard_fingerprint
+                        dst = ar.exit_fingerprint
+                        if src and dst and src in id_set and dst in id_set:
+                            key = (src, dst, "analysis")
+                            if key not in seen:
+                                c = ar.path_confidence if ar.path_confidence is not None else ar.exit_match_score
+                                edges.append({
+                                    "source": src,
+                                    "target": dst,
+                                    "type": "analysis",
+                                    "confidence": float(c) if c is not None else 0.7
+                                })
+                                seen.add(key)
+                    map_data = {
+                        "nodes": nodes,
+                        "edges": edges,
+                        "total": len(base)
+                    }
+                    cache_key = f"tor:relay_map:{t or 'all'}:{max_nodes}:"
+                    await redis.setex(cache_key, 1800, json.dumps(map_data))
+            except Exception:
+                pass
 

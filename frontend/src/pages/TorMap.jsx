@@ -18,6 +18,8 @@ function TorMap() {
   const [chargeStrength] = useState(-50)
   const [showLabels, setShowLabels] = useState(false)
   const [totalCounts, setTotalCounts] = useState({ total: 0, guard: 0, exit: 0, middle: 0 })
+  const cacheRef = useRef(new Map())
+  const CACHE_TTL_MS = 120000
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -36,6 +38,18 @@ function TorMap() {
     setLoading(true)
     setIsRefreshing(true)
     try {
+      const cacheKey = JSON.stringify({ maxNodes, selectedType, q: (search || '').trim() })
+      const now = Date.now()
+      const cached = cacheRef.current.get(cacheKey)
+      if (cached && (now - cached.timestamp) < CACHE_TTL_MS) {
+        const { nodes, edges, totals } = cached.data
+        setTotalCounts(totals)
+        setRelays(nodes)
+        setLinks(edges)
+        setLoading(false)
+        setIsRefreshing(false)
+        return
+      }
       // Try to get map data first (includes all relays)
       try {
         const params = { max_nodes: maxNodes }
@@ -70,6 +84,18 @@ function TorMap() {
             setLinks(edgeData)
             setLoading(false)
             setIsRefreshing(false)
+            cacheRef.current.set(cacheKey, {
+              timestamp: Date.now(),
+              data: {
+                nodes: filtered,
+                edges: edgeData,
+                totals: { total, guard: guards, exit: exits, middle }
+              }
+            })
+            if (cacheRef.current.size > 20) {
+              const firstKey = cacheRef.current.keys().next().value
+              cacheRef.current.delete(firstKey)
+            }
             return
           } else if (mapResponse.data.message) {
             // Show message if no relays found
@@ -99,6 +125,18 @@ function TorMap() {
 
       const filtered = applyClientFilters(relayData)
       setRelays(filtered)
+      cacheRef.current.set(cacheKey, {
+        timestamp: Date.now(),
+        data: {
+          nodes: filtered,
+          edges: [],
+          totals: { total, guard: guards, exit: exits, middle }
+        }
+      })
+      if (cacheRef.current.size > 20) {
+        const firstKey = cacheRef.current.keys().next().value
+        cacheRef.current.delete(firstKey)
+      }
     } catch (error) {
       console.error('Error fetching relays:', error)
       setRelays([])
