@@ -214,6 +214,7 @@ function TorMap() {
 
   const drawMap = () => {
     if (!svgRef.current) return
+    const large = relays.length > 400
 
     const container = svgRef.current.parentElement
     const width = container ? container.clientWidth : 1200
@@ -238,18 +239,23 @@ function TorMap() {
       })
     svg.call(zoom)
 
-    // Create force simulation
+    // Create force simulation (tuned for large graphs)
     const simulation = d3.forceSimulation(relays)
-      .force('charge', d3.forceManyBody().strength(chargeStrength))
+      .alphaMin(0.03)
+      .alphaDecay(0.12)
+      .velocityDecay(0.5)
+      .force('charge', d3.forceManyBody().strength(large ? -30 : chargeStrength))
       .force('center', d3.forceCenter(width / 2, height / 2))
       .force('collision', d3.forceCollide().radius(d => {
         const base = Math.sqrt((d.bandwidth || 1000) / 1000) * 5.0
         const r = Math.max(7, Math.min(base, 30))
-        return r * 0.85
+        return (large ? r * 0.7 : r * 0.85)
       }))
-      .force('x', d3.forceX(width / 2).strength(0.045))
-      .force('y', d3.forceY(height / 2).strength(0.045))
-      .force('link', d3.forceLink(links).id(d => d.id).distance(28).strength(d => (d.confidence || 0.7) * 0.45))
+      .force('x', d3.forceX(width / 2).strength(large ? 0.06 : 0.045))
+      .force('y', d3.forceY(height / 2).strength(large ? 0.06 : 0.045))
+    if (!large && links.length <= 800) {
+      simulation.force('link', d3.forceLink(links).id(d => d.id).distance(24).strength(d => (d.confidence || 0.7) * 0.4))
+    }
 
     // Color scale
     const colorScale = d3.scaleOrdinal()
@@ -260,7 +266,7 @@ function TorMap() {
       .domain(['family', 'analysis'])
       .range(['#7f8c8d', '#6c8efb'])
 
-    const link = g.append('g')
+    const link = (!large && links.length <= 800) ? g.append('g')
       .attr('stroke-linecap', 'round')
       .selectAll('line')
       .data(links)
@@ -268,7 +274,7 @@ function TorMap() {
       .append('line')
       .attr('stroke', d => linkColor(d.type || 'analysis'))
       .attr('stroke-width', d => 0.8 + ((d.confidence || 0.6) * 2.2))
-      .attr('opacity', 0.5)
+      .attr('opacity', 0.5) : null
 
     // Create nodes
     const node = g.append('g')
@@ -329,12 +335,15 @@ function TorMap() {
     })
 
     // Update positions on tick
+    let tickCount = 0
     simulation.on('tick', () => {
+      tickCount++
+      if (large && tickCount % 2 !== 0) return
       link
-        .attr('x1', d => d.source.x)
-        .attr('y1', d => d.source.y)
-        .attr('x2', d => d.target.x)
-        .attr('y2', d => d.target.y)
+        && link.attr('x1', d => d.source.x)
+               .attr('y1', d => d.source.y)
+               .attr('x2', d => d.target.x)
+               .attr('y2', d => d.target.y)
 
       node
         .attr('cx', d => d.x)

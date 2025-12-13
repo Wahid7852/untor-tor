@@ -105,10 +105,6 @@ function FlowViewer() {
     }
   }, [selectedFlow])
 
-  if (loading) {
-    return <div className="loading">Loading flows...</div>
-  }
-
   const timelineData = useMemo(() => {
     const timelineDataMap = new Map()
     flows
@@ -126,6 +122,10 @@ function FlowViewer() {
       })
     return Array.from(timelineDataMap.values()).sort((a, b) => new Date(a.time) - new Date(b.time))
   }, [flows])
+ 
+  if (loading) {
+    return <div className="loading">Loading flows...</div>
+  }
 
   const sortedFlows = [...flows].sort((a, b) => {
     if (!sortKey) return 0

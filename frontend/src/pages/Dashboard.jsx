@@ -29,45 +29,6 @@ function Dashboard() {
     checkCaptureStatus()
     fetchTorStatus()
     const chartTimer = setTimeout(() => setChartsReady(true), 300)
-    
-    // Set up WebSocket connection
-    const ws = new WebSocket('ws://localhost:8000/api/v1/ws')
-    
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data)
-      if (data.type === 'stats') {
-        setStats(prev => ({
-          ...prev,
-          total_flows: data.total_flows,
-          tor_flows: data.tor_flows
-        }))
-        
-        // Update refresh progress if available
-        if (data.refresh_status === 'running' && data.refresh_progress) {
-          const progress = typeof data.refresh_progress === 'string' 
-            ? JSON.parse(data.refresh_progress) 
-            : data.refresh_progress
-          setRefreshProgress(prev => ({
-            ...prev,
-            isOpen: true,
-            progress: progress.percent || 0,
-            phase: progress.phase || 'fetch',
-            message: progress.message || ''
-          }))
-        } else if (data.refresh_status === 'complete') {
-          setRefreshProgress(prev => ({
-            ...prev,
-            progress: 100,
-            phase: 'complete',
-            message: 'Refresh completed successfully!'
-          }))
-          // Close modal after 2 seconds
-          setTimeout(() => {
-            setRefreshProgress(prev => ({ ...prev, isOpen: false }))
-          }, 2000)
-        }
-      }
-    }
 
     // Poll capture status if capturing
     const statusInterval = setInterval(() => {
@@ -77,7 +38,6 @@ function Dashboard() {
     }, 2000)
 
     return () => {
-      ws.close()
       clearInterval(statusInterval)
       clearTimeout(chartTimer)
     }
