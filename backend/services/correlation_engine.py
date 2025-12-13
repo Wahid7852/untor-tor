@@ -302,8 +302,9 @@ class CorrelationEngine:
         guard_conf = float(path_result.get('guard_confidence', 0.0))
         exit_similarity = float(exit_score)
         device_conf = float(device_attribution_confidence) if device_attribution_confidence is not None else None
-        base_blend = 0.85 if device_conf is not None else 1.0
-        device_blend = 0.15 if device_conf is not None else 0.0
+        # Boost confidence more aggressively when device corroboration exists
+        base_blend = 0.7 if device_conf is not None else 1.0
+        device_blend = 0.3 if device_conf is not None else 0.0
         final_confidence = min(1.0, base_confidence * base_blend + (device_conf or 0.0) * device_blend)
         path_result['confidence'] = final_confidence
         
@@ -330,8 +331,8 @@ class CorrelationEngine:
                 'guard_confidence': guard_conf,
                 'device_attribution_confidence': device_conf if device_conf is not None else None,
                 'weights': {
-                    'exit': 0.7,
-                    'guard': 0.3,
+                    'exit': 0.85,
+                    'guard': 0.15,
                     'base_blend': base_blend,
                     'device_blend': device_blend
                 },
@@ -470,10 +471,11 @@ class CorrelationEngine:
         else:
             selected_middle = random.choice(middles)
         
+        # Emphasize exit timing similarity for stronger overall confidence
         return {
             'guard': selected_guard.id,
             'middle': selected_middle.id,
-            'confidence': exit_score * 0.6 + guard_confidence * 0.4,
+            'confidence': exit_score * 0.85 + guard_confidence * 0.15,
             'guard_confidence': guard_confidence,
             'reasoning': {
                 'exit_selection': 'DTW timing correlation',
