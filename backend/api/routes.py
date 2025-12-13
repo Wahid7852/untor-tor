@@ -363,7 +363,7 @@ async def get_flows(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=60"
+    resp.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=120"
     try:
         last_mod_dt = None
         for f in flows:
@@ -427,7 +427,7 @@ async def get_relays(
                     return Response(status_code=304)
                 resp = JSONResponse(content=data)
                 resp.headers["ETag"] = etag
-                resp.headers["Cache-Control"] = "public, max-age=300"
+                resp.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=120"
                 # Use last_seen max as Last-Modified if available
                 try:
                     last_mod = None
@@ -487,7 +487,7 @@ async def get_relays(
         return Response(status_code=304)
     resp = JSONResponse(content=response)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=300"
+    resp.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=120"
     try:
         last_mod_dt = None
         for r in relays:
@@ -537,7 +537,7 @@ async def get_relay_map(
                         return Response(status_code=304)
                     resp = JSONResponse(content=cached_data)
                     resp.headers["ETag"] = etag
-                    resp.headers["Cache-Control"] = "public, max-age=1800"
+                    resp.headers["Cache-Control"] = "public, max-age=1800, stale-while-revalidate=600"
                     if last_refresh:
                         resp.headers["Last-Modified"] = last_refresh
                     return resp
@@ -679,7 +679,7 @@ async def get_relay_map(
         return Response(status_code=304)
     resp = JSONResponse(content=map_data)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=1800"
+    resp.headers["Cache-Control"] = "public, max-age=1800, stale-while-revalidate=600"
     if last_refresh:
         resp.headers["Last-Modified"] = last_refresh
     return resp
@@ -732,7 +732,7 @@ async def get_analysis_results(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=120"
+    resp.headers["Cache-Control"] = "public, max-age=120, stale-while-revalidate=120"
     try:
         last_mod_dt = None
         for r in results:
@@ -775,7 +775,7 @@ async def get_guard_estimates(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=120"
+    resp.headers["Cache-Control"] = "public, max-age=120, stale-while-revalidate=120"
     try:
         from sqlalchemy import select, func
         result = await db.execute(select(func.max(GuardEstimate.last_updated)))
@@ -1140,7 +1140,7 @@ async def get_network_interfaces(request: Request = None):
             return Response(status_code=304)
         resp = JSONResponse(content=payload)
         resp.headers["ETag"] = etag
-        resp.headers["Cache-Control"] = "public, max-age=30"
+        resp.headers["Cache-Control"] = "public, max-age=30, stale-while-revalidate=60"
         from datetime import datetime
         resp.headers["Last-Modified"] = datetime.utcnow().isoformat()
         return resp
@@ -1149,7 +1149,7 @@ async def get_network_interfaces(request: Request = None):
 
 
 @router.get("/tor-status")
-async def get_tor_status():
+async def get_tor_status(request: Request = None):
     """Check if Tor is running on the system"""
     try:
         from utils.tor_detector import check_tor_running, check_tor_installed, check_tor_browser_running, get_tor_socks_port
@@ -1183,7 +1183,7 @@ async def get_tor_status():
         else:
             recommendation = "Tor is running - you can start capturing traffic"
         
-        return {
+        payload = {
             "tor_running": tor_running,
             "tor_message": tor_message,
             "tor_browser_running": tor_browser_running,
@@ -1192,6 +1192,18 @@ async def get_tor_status():
             "install_message": install_msg,
             "recommendation": recommendation
         }
+        import json, hashlib
+        raw = json.dumps(payload).encode("utf-8")
+        etag = hashlib.md5(raw).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        from datetime import datetime
+        resp = JSONResponse(content=payload)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=30, stale-while-revalidate=60"
+        resp.headers["Last-Modified"] = datetime.utcnow().isoformat()
+        return resp
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error checking Tor status: {str(e)}")
 

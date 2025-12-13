@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import axios from 'axios'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import RefreshProgressModal from '../components/RefreshProgressModal'
@@ -21,6 +21,7 @@ function Dashboard() {
   const [refreshProgress, setRefreshProgress] = useState({ isOpen: false, progress: 0, phase: 'initializing', message: '' })
   const navigate = useNavigate()
   const [chartsReady, setChartsReady] = useState(false)
+  const statsEtagsRef = useRef(new Map())
 
   useEffect(() => {
     fetchStats()
@@ -224,18 +225,25 @@ function Dashboard() {
 
   const fetchStats = async () => {
     try {
+      const hFlows = statsEtagsRef.current.get('flows') || {}
+      const hResults = statsEtagsRef.current.get('results') || {}
+      const hGuards = statsEtagsRef.current.get('guards') || {}
       const [flowsRes, resultsRes, guardsRes] = await Promise.all([
-        axios.get(`${API_BASE}/flows?limit=1`),
-        axios.get(`${API_BASE}/analysis-results?limit=1`),
-        axios.get(`${API_BASE}/guard-estimates?limit=5`)
+        axios.get(`${API_BASE}/flows?limit=1`, { headers: hFlows.etag ? { 'If-None-Match': hFlows.etag, 'If-Modified-Since': hFlows.lastModified || '' } : undefined, validateStatus: s => (s >= 200 && s < 300) || s === 304 }),
+        axios.get(`${API_BASE}/analysis-results?limit=1`, { headers: hResults.etag ? { 'If-None-Match': hResults.etag, 'If-Modified-Since': hResults.lastModified || '' } : undefined, validateStatus: s => (s >= 200 && s < 300) || s === 304 }),
+        axios.get(`${API_BASE}/guard-estimates?limit=5`, { headers: hGuards.etag ? { 'If-None-Match': hGuards.etag, 'If-Modified-Since': hGuards.lastModified || '' } : undefined, validateStatus: s => (s >= 200 && s < 300) || s === 304 })
       ])
 
-      setStats({
-        total_flows: flowsRes.data.total || 0,
-        tor_flows: flowsRes.data.flows.filter(f => f.is_tor).length,
-        analysis_results: resultsRes.data.total || 0,
-        top_guards: guardsRes.data.guards.length
-      })
+      const newStats = {
+        total_flows: flowsRes.status === 304 ? (stats?.total_flows || 0) : (flowsRes.data.total || 0),
+        tor_flows: flowsRes.status === 304 ? (stats?.tor_flows || 0) : (flowsRes.data.flows.filter(f => f.is_tor).length),
+        analysis_results: resultsRes.status === 304 ? (stats?.analysis_results || 0) : (resultsRes.data.total || 0),
+        top_guards: guardsRes.status === 304 ? (stats?.top_guards || 0) : (guardsRes.data.guards.length || 0)
+      }
+      setStats(newStats)
+      statsEtagsRef.current.set('flows', { etag: flowsRes.headers?.etag, lastModified: flowsRes.headers?.['last-modified'] })
+      statsEtagsRef.current.set('results', { etag: resultsRes.headers?.etag, lastModified: resultsRes.headers?.['last-modified'] })
+      statsEtagsRef.current.set('guards', { etag: guardsRes.headers?.etag, lastModified: guardsRes.headers?.['last-modified'] })
     } catch (error) {
       console.error('Error fetching stats:', error)
     } finally {
@@ -308,11 +316,11 @@ function Dashboard() {
     )
   }
 
-  const chartData = [
+  const chartData = useMemo(() => ([
     { name: 'Total Flows', value: stats?.total_flows || 0 },
     { name: 'Tor Flows', value: stats?.tor_flows || 0 },
     { name: 'Analysis Results', value: stats?.analysis_results || 0 }
-  ]
+  ]), [stats])
 
   return (
     <div className="dashboard">

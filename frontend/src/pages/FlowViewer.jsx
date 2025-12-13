@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useMemo } from 'react'
 import axios from 'axios'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import { useNavigate } from 'react-router-dom'
@@ -103,30 +103,23 @@ function FlowViewer() {
     return <div className="loading">Loading flows...</div>
   }
 
-  // Group flows by time bucket (1 second intervals) for better visualization
-  const timelineDataMap = new Map()
-  flows
-    .filter(f => f.start_time)
-    .forEach(f => {
-      const date = new Date(f.start_time)
-      const timeKey = date.toISOString().substring(0, 19) // YYYY-MM-DDTHH:mm:ss
-      const timeLabel = date.toLocaleString() // Full datetime
-      
-      if (!timelineDataMap.has(timeKey)) {
-        timelineDataMap.set(timeKey, {
-          time: timeLabel,
-          flows: 0,
-          tor: 0
-        })
-      }
-      const entry = timelineDataMap.get(timeKey)
-      entry.flows += 1
-      if (f.is_tor) entry.tor += 1
-    })
-  
-  const timelineData = Array.from(timelineDataMap.values()).sort((a, b) => 
-    new Date(a.time) - new Date(b.time)
-  )
+  const timelineData = useMemo(() => {
+    const timelineDataMap = new Map()
+    flows
+      .filter(f => f.start_time)
+      .forEach(f => {
+        const date = new Date(f.start_time)
+        const timeKey = date.toISOString().substring(0, 19)
+        const timeLabel = date.toLocaleString()
+        if (!timelineDataMap.has(timeKey)) {
+          timelineDataMap.set(timeKey, { time: timeLabel, flows: 0, tor: 0 })
+        }
+        const entry = timelineDataMap.get(timeKey)
+        entry.flows += 1
+        if (f.is_tor) entry.tor += 1
+      })
+    return Array.from(timelineDataMap.values()).sort((a, b) => new Date(a.time) - new Date(b.time))
+  }, [flows])
 
   const sortedFlows = [...flows].sort((a, b) => {
     if (!sortKey) return 0
