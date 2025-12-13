@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import axios from 'axios'
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import { useNavigate } from 'react-router-dom'
 import './FlowViewer.css'
 import { formatPct } from '../utils/format'
@@ -24,12 +23,19 @@ function FlowViewer() {
   const [sortKey, setSortKey] = useState(null)
   const [sortDir, setSortDir] = useState('asc')
   const [chartsReady, setChartsReady] = useState(false)
+  const [Recharts, setRecharts] = useState(null)
 
   useEffect(() => {
     fetchFlows()
     const t = setTimeout(() => setChartsReady(true), 300)
     return () => clearTimeout(t)
   }, [torOnly, page])
+  
+  useEffect(() => {
+    if (chartsReady && !Recharts) {
+      import('recharts').then(mod => setRecharts(mod)).catch(() => {})
+    }
+  }, [chartsReady, Recharts])
 
   const fetchFlows = async () => {
     setLoading(true)
@@ -235,18 +241,18 @@ function FlowViewer() {
 
           <div className="timeline-chart">
             <h3>Flow Timeline</h3>
-            {chartsReady ? (
-              <ResponsiveContainer width="100%" height={200}>
-                <LineChart data={timelineData}>
-                  <CartesianGrid strokeDasharray="3 3" />
-                  <XAxis dataKey="time" />
-                  <YAxis />
-                  <Tooltip />
-                  <Legend />
-                  <Line type="monotone" dataKey="flows" stroke="#3498db" name="All Flows" />
-                  <Line type="monotone" dataKey="tor" stroke="#e74c3c" name="Tor Flows" />
-                </LineChart>
-              </ResponsiveContainer>
+            {chartsReady && Recharts ? (
+              <Recharts.ResponsiveContainer width="100%" height={200}>
+                <Recharts.LineChart data={timelineData}>
+                  <Recharts.CartesianGrid strokeDasharray="3 3" />
+                  <Recharts.XAxis dataKey="time" />
+                  <Recharts.YAxis />
+                  <Recharts.Tooltip />
+                  <Recharts.Legend />
+                  <Recharts.Line type="monotone" dataKey="flows" stroke="#3498db" name="All Flows" />
+                  <Recharts.Line type="monotone" dataKey="tor" stroke="#e74c3c" name="Tor Flows" />
+                </Recharts.LineChart>
+              </Recharts.ResponsiveContainer>
             ) : (
               <div style={{ height: 200, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
                 Preparing chart…

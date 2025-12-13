@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react'
 import axios from 'axios'
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import RefreshProgressModal from '../components/RefreshProgressModal'
 import './Dashboard.css'
 import { useNavigate } from 'react-router-dom'
@@ -22,6 +21,7 @@ function Dashboard() {
   const navigate = useNavigate()
   const [chartsReady, setChartsReady] = useState(false)
   const statsEtagsRef = useRef(new Map())
+  const [Recharts, setRecharts] = useState(null)
 
   useEffect(() => {
     fetchStats()
@@ -82,6 +82,12 @@ function Dashboard() {
       clearTimeout(chartTimer)
     }
   }, [capturing])
+  
+  useEffect(() => {
+    if (chartsReady && !Recharts) {
+      import('recharts').then(mod => setRecharts(mod)).catch(() => {})
+    }
+  }, [chartsReady, Recharts])
   
   const fetchInterfaces = async () => {
     try {
@@ -521,17 +527,17 @@ function Dashboard() {
 
         <div className="card">
           <h2>Flow Statistics</h2>
-          {chartsReady ? (
-            <ResponsiveContainer width="100%" height={300}>
-              <BarChart data={chartData}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="name" />
-                <YAxis />
-                <Tooltip />
-                <Legend />
-                <Bar dataKey="value" fill="#3498db" />
-              </BarChart>
-            </ResponsiveContainer>
+          {chartsReady && Recharts ? (
+            <Recharts.ResponsiveContainer width="100%" height={300}>
+              <Recharts.BarChart data={chartData}>
+                <Recharts.CartesianGrid strokeDasharray="3 3" />
+                <Recharts.XAxis dataKey="name" />
+                <Recharts.YAxis />
+                <Recharts.Tooltip />
+                <Recharts.Legend />
+                <Recharts.Bar dataKey="value" fill="#3498db" />
+              </Recharts.BarChart>
+            </Recharts.ResponsiveContainer>
           ) : (
             <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
               Preparing chart…

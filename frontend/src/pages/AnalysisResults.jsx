@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react'
 import axios from 'axios'
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from 'recharts'
 import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
 import { formatPct, formatNum } from '../utils/format'
@@ -19,6 +18,8 @@ function AnalysisResults() {
   const location = useLocation()
   const params = new URLSearchParams(location.search)
   const flowQuery = params.get('flow_id')
+  const [Recharts, setRecharts] = useState(null)
+  const [chartsReady, setChartsReady] = useState(false)
   const copyToClipboard = async (text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -27,7 +28,15 @@ function AnalysisResults() {
 
   useEffect(() => {
     fetchData()
+    const t = setTimeout(() => setChartsReady(true), 300)
+    return () => clearTimeout(t)
   }, [flowQuery])
+  
+  useEffect(() => {
+    if (chartsReady && !Recharts) {
+      import('recharts').then(mod => setRecharts(mod)).catch(() => {})
+    }
+  }, [chartsReady, Recharts])
 
   const fetchData = async () => {
     setLoading(true)
@@ -195,16 +204,22 @@ function AnalysisResults() {
 
         <div className="card">
           <h2>Top Guard Estimates</h2>
-          <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={guardProbData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" />
-              <YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
-              <Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
-              <Legend />
-              <Bar dataKey="probability" fill="#3498db" name="Probability %" />
-            </BarChart>
-          </ResponsiveContainer>
+          {chartsReady && Recharts ? (
+            <Recharts.ResponsiveContainer width="100%" height={300}>
+              <Recharts.BarChart data={guardProbData}>
+                <Recharts.CartesianGrid strokeDasharray="3 3" />
+                <Recharts.XAxis dataKey="name" />
+                <Recharts.YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
+                <Recharts.Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
+                <Recharts.Legend />
+                <Recharts.Bar dataKey="probability" fill="#3498db" name="Probability %" />
+              </Recharts.BarChart>
+            </Recharts.ResponsiveContainer>
+          ) : (
+            <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
+              Preparing chart…
+            </div>
+          )}
         </div>
 
         <div className="card">
@@ -212,8 +227,9 @@ function AnalysisResults() {
           <div style={{ marginBottom: 8, color: '#666' }}>
             Confidence reflects how strongly we believe the reconstructed path matches the observed flow.
           </div>
-          <ResponsiveContainer width="100%" height={300}>
-            <LineChart data={confidenceData}>
+          {chartsReady && Recharts ? (
+          <Recharts.ResponsiveContainer width="100%" height={300}>
+            <Recharts.LineChart data={confidenceData}>
               <defs>
                 <linearGradient id="confGradient" x1="0" y1="0" x2="1" y2="0">
                   <stop offset="0%" stopColor="#3498db" />
@@ -224,17 +240,17 @@ function AnalysisResults() {
                   <stop offset="100%" stopColor="#f39c12" />
                 </linearGradient>
               </defs>
-              <CartesianGrid strokeDasharray="4 4" stroke="#eee" />
-              <XAxis dataKey="flow" tick={{ fill: '#666' }} />
-              <YAxis tick={{ fill: '#666' }} tickFormatter={(v) => `${v.toFixed(2)}%`} />
-              <Tooltip
+              <Recharts.CartesianGrid strokeDasharray="4 4" stroke="#eee" />
+              <Recharts.XAxis dataKey="flow" tick={{ fill: '#666' }} />
+              <Recharts.YAxis tick={{ fill: '#666' }} tickFormatter={(v) => `${v.toFixed(2)}%`} />
+              <Recharts.Tooltip
                 formatter={(value, name) => [`${Number(value).toFixed(2)}%`, name]}
                 contentStyle={{ background: '#fff', border: '1px solid #ddd', borderRadius: 6 }}
                 labelStyle={{ color: '#333' }}
               />
-              <Legend verticalAlign="top" height={36} />
-              <ReferenceLine y={avgConfidence} stroke="#999" strokeDasharray="3 3" label={{ value: `Avg ${(avgConfidence).toFixed(2)}%`, position: 'right', fill: '#666' }} />
-              <Line
+              <Recharts.Legend verticalAlign="top" height={36} />
+              <Recharts.ReferenceLine y={avgConfidence} stroke="#999" strokeDasharray="3 3" label={{ value: `Avg ${(avgConfidence).toFixed(2)}%`, position: 'right', fill: '#666' }} />
+              <Recharts.Line
                 type="monotone"
                 dataKey="confidence"
                 stroke="url(#confGradient)"
@@ -243,7 +259,7 @@ function AnalysisResults() {
                 activeDot={{ r: 6 }}
                 name="Path Confidence %"
               />
-              <Line
+              <Recharts.Line
                 type="monotone"
                 dataKey="guard_confidence"
                 stroke="url(#guardGradient)"
@@ -252,8 +268,13 @@ function AnalysisResults() {
                 activeDot={{ r: 6 }}
                 name="Guard Confidence %"
               />
-            </LineChart>
-          </ResponsiveContainer>
+            </Recharts.LineChart>
+          </Recharts.ResponsiveContainer>
+          ) : (
+            <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
+              Preparing chart…
+            </div>
+          )}
         </div>
 
         <div className="card">
