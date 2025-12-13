@@ -311,6 +311,12 @@ function Dashboard() {
     }
   }
 
+  const chartData = useMemo(() => ([
+    { name: 'Total Flows', value: stats?.total_flows || 0 },
+    { name: 'Tor Flows', value: stats?.tor_flows || 0 },
+    { name: 'Analysis Results', value: stats?.analysis_results || 0 }
+  ]), [stats])
+ 
   if (loading) {
     return (
       <div className="loading">
@@ -321,12 +327,6 @@ function Dashboard() {
       </div>
     )
   }
-
-  const chartData = useMemo(() => ([
-    { name: 'Total Flows', value: stats?.total_flows || 0 },
-    { name: 'Tor Flows', value: stats?.tor_flows || 0 },
-    { name: 'Analysis Results', value: stats?.analysis_results || 0 }
-  ]), [stats])
 
   return (
     <div className="dashboard">
