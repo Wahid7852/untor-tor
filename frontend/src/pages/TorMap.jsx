@@ -35,7 +35,10 @@ function TorMap() {
     try {
       // Try to get map data first (includes all relays)
       try {
-        const mapResponse = await axios.get(`${API_BASE}/relays/map`)
+        const params = { max_nodes: maxNodes }
+        if (selectedType && selectedType !== 'all') params.type = selectedType
+        if (search && search.trim()) params.q = search.trim()
+        const mapResponse = await axios.get(`${API_BASE}/relays/map`, { params })
         if (mapResponse.data) {
           // Check if we have nodes
           if (mapResponse.data.nodes && mapResponse.data.nodes.length > 0) {
@@ -79,7 +82,7 @@ function TorMap() {
       }
       
       // Fallback to regular relays endpoint
-      const params = {}
+      const params = { limit: maxNodes }
       if (selectedType === 'exit') params.is_exit = true
       if (selectedType === 'guard') params.is_guard = true
 

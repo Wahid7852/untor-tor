@@ -423,35 +423,61 @@ async def get_relays(
 
 @router.get("/relays/map")
 async def get_relay_map(
+    max_nodes: int = 300,
+    type: Optional[str] = None,
+    q: Optional[str] = None,
     db: AsyncSession = Depends(get_db)
 ):
-    """Get Tor network map for visualization - uses cached data when available"""
+    """Get Tor network map for visualization - supports params and uses cached data when available"""
     from database.connection import redis_client
+    
+    # Build cache key with params
+    cache_key = "tor:relay_map"
+    if type or q or max_nodes:
+        cache_key = f"tor:relay_map:{type or 'all'}:{max_nodes}:{(q or '').strip()[:24]}"
     
     if redis_client:
         try:
-            cached = await redis_client.get("tor:relay_map")
+            cached = await redis_client.get(cache_key)
             if cached:
                 import json
                 cached_data = json.loads(cached)
                 # Only return cached data if it has nodes
                 if cached_data.get("nodes") and len(cached_data["nodes"]) > 0:
-                    print("Returning cached relay map data")
+                    print(f"Returning cached relay map data for key {cache_key}")
                     return cached_data
         except Exception as e:
             print(f"Error reading cached relay map: {e}")
             pass
     
     # Try to get valid relays first, fall back to all relays if none are marked valid
-    result = await db.execute(
-        select(Relay).where(Relay.is_valid == True)
-    )
+    base_query = select(Relay)
+    if type == "exit":
+        base_query = base_query.where(Relay.is_exit == True)
+    elif type == "guard":
+        base_query = base_query.where(Relay.is_guard == True)
+    # Prefer valid relays
+    query_valid = base_query.where(Relay.is_valid == True)
+    result = await db.execute(query_valid)
     relays = list(result.scalars().all())
     
     # If no valid relays found, try getting all relays (might be a flag issue)
     if not relays:
-        result_all = await db.execute(select(Relay))
+        result_all = await db.execute(base_query)
         relays = list(result_all.scalars().all())
+    
+    # Optional search filter
+    if q:
+        ql = q.lower().strip()
+        relays = [r for r in relays if (r.nickname and ql in r.nickname.lower()) or (r.ip_address and ql in r.ip_address.lower()) or (ql in r.id.lower())]
+    
+    # Limit max nodes by bandwidth if present
+    if isinstance(max_nodes, int) and max_nodes > 0 and len(relays) > max_nodes:
+        try:
+            relays.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
+        except Exception:
+            pass
+        relays = relays[:max_nodes]
     
     if not relays:
         # Return empty structure with message
@@ -536,8 +562,8 @@ async def get_relay_map(
     if redis_client:
         try:
             import json
-            await redis_client.setex("tor:relay_map", 1800, json.dumps(map_data))
-            print(f"Cached relay map with {len(relays)} relays for 30 minutes")
+            await redis_client.setex(cache_key, 1800, json.dumps(map_data))
+            print(f"Cached relay map with {len(relays)} relays for 30 minutes under key {cache_key}")
         except Exception as e:
             print(f"Error caching relay map: {e}")
             pass
@@ -1082,17 +1108,43 @@ async def websocket_endpoint(websocket: WebSocket):
         while True:
             # Send periodic updates
             import asyncio
-            await asyncio.sleep(5)
+            await asyncio.sleep(10)
             
             # Get latest stats
             async with AsyncSessionLocal() as db:
-                flow_count = await db.execute(select(func.count(Flow.id)))
-                tor_flow_count = await db.execute(
-                    select(func.count(Flow.id)).where(Flow.is_tor_predicted == True)
-                )
+                flow_count = None
+                tor_flow_count = None
                 redis = await get_redis()
                 refresh_status = None
                 refresh_progress = None
+                if redis:
+                    try:
+                        # Try cached counts first (set elsewhere or by us below)
+                        fc_raw = await redis.get("stats:flow_count")
+                        tfc_raw = await redis.get("stats:tor_flow_count")
+                        if fc_raw is not None:
+                            flow_count = int(fc_raw)
+                        if tfc_raw is not None:
+                            tor_flow_count = int(tfc_raw)
+                    except Exception:
+                        pass
+                if flow_count is None or tor_flow_count is None:
+                    # Compute counts and cache briefly to reduce DB load from frequent WS updates
+                    try:
+                        fc_res = await db.execute(select(func.count(Flow.id)))
+                        flow_count = fc_res.scalar() or 0
+                        tfc_res = await db.execute(select(func.count(Flow.id)).where(Flow.is_tor_predicted == True))
+                        tor_flow_count = tfc_res.scalar() or 0
+                        if redis:
+                            try:
+                                await redis.setex("stats:flow_count", 30, str(flow_count))
+                                await redis.setex("stats:tor_flow_count", 30, str(tor_flow_count))
+                            except Exception:
+                                pass
+                    except Exception:
+                        flow_count = 0
+                        tor_flow_count = 0
+                
                 if redis:
                     try:
                         refresh_status = await redis.get("tor:refresh:status")
@@ -1110,8 +1162,8 @@ async def websocket_endpoint(websocket: WebSocket):
                         refresh_progress = None
                 payload = {
                     "type": "stats",
-                    "total_flows": flow_count.scalar(),
-                    "tor_flows": tor_flow_count.scalar(),
+                    "total_flows": flow_count,
+                    "tor_flows": tor_flow_count,
                     "timestamp": datetime.now().isoformat()
                 }
                 if refresh_status:
