@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 from contextlib import asynccontextmanager
 import uvicorn
 import asyncio
@@ -126,6 +127,7 @@ app.add_middleware(
 
 # Audit middleware
 app.add_middleware(AuditMiddleware)
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 # Include routers
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["authentication"])

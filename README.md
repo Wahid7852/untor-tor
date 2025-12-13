@@ -180,6 +180,17 @@ npm run dev
 
 The frontend will be available at `http://localhost:3000`
 
+### Quick Run (Windows/Linux)
+
+- Windows:
+  - Open PowerShell and run: `.\scripts\run_windows.ps1`
+  - Use `-BackendOnly` or `-FrontendOnly` to start a single part
+  - Backend at `http://localhost:8000`, Frontend at `http://localhost:3000`
+- Linux:
+  - Run: `bash ./scripts/run_linux.sh`
+  - Use `--backend` or `--frontend` to start a single part
+  - Logs: `/tmp/backend.log`, `/tmp/frontend.log`
+
 ## Usage
 
 ### 0. Authentication
@@ -297,6 +308,31 @@ Click "Download PDF Report" from the Dashboard to generate a forensic report.
 - Recharts for statistical charts
 - Real-time WebSocket updates
 - Interactive flow timeline
+- Non-technical PDF report with overview cards, detailed reasoning, and final summary
+- Relay metadata enrichment in reports (nickname, IP, country)
+
+### Server Efficiency
+- Redis caching of Tor relay lists and frequent queries
+- GZip compression enabled for API responses
+- Limited request concurrency and keep-alive tuning for stability
+
+### Cross-Platform
+- Windows and Linux run scripts to bootstrap backend/frontend quickly
+- Cloud-first option via Supabase/Upstash on Windows to avoid local DB setup
+
+## Why This Is Effective
+- Combines ML classification with timing correlation and Bayesian guard estimation
+- Produces clear, presentable forensic reports suitable for non-technical audiences
+- Built with modular services for rapid experimentation and scaling
+- Designed for hackathon velocity but structured for future deep research
+
+## Future Scope
+- Train ML models on real labeled datasets to improve precision and recall
+- Add cross-correlation and spectral measures to complement DTW
+- Expand side-channel attribution with OS/NIC fingerprint libraries
+- Introduce queue-based batch analysis and horizontal scaling
+- Add test suites and CI with lint/type checks for robustness
+
 
 ## Configuration
 

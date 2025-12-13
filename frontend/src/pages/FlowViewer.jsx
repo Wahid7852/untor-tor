@@ -3,6 +3,7 @@ import axios from 'axios'
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import { useNavigate } from 'react-router-dom'
 import './FlowViewer.css'
+import { formatPct } from '../utils/format'
 
 const API_BASE = '/api/v1'
 
@@ -215,6 +216,25 @@ function FlowViewer() {
             <button className="btn btn-primary" onClick={fetchFlows}>
               Refresh
             </button>
+            <button
+              className="btn btn-success"
+              style={{ marginLeft: 8 }}
+              onClick={async () => {
+                const visible = sortedFlows.slice(page * pageSize, page * pageSize + pageSize)
+                setAnalysisBanner({ type: 'info', message: `Analyzing ${visible.length} visible flows...` })
+                try {
+                  await Promise.all(visible.map(f => axios.post(`${API_BASE}/analyze-flow/${f.id}`)))
+                  setAnalysisBanner({ type: 'success', message: `Analyzed ${visible.length} flows. Refreshing...` })
+                  await fetchFlows()
+                  setTimeout(() => setAnalysisBanner(null), 3000)
+                } catch (e) {
+                  setAnalysisBanner({ type: 'error', message: 'Error analyzing some flows' })
+                  setTimeout(() => setAnalysisBanner(null), 4000)
+                }
+              }}
+            >
+              Analyze Visible
+            </button>
           </div>
 
           <div className="timeline-chart">
@@ -250,7 +270,7 @@ function FlowViewer() {
               </tr>
             </thead>
             <tbody>
-              {sortedFlows.map(flow => (
+              {sortedFlows.slice(page * pageSize, page * pageSize + pageSize).map(flow => (
                 <tr
                   key={flow.id}
                   className={selectedFlow?.id === flow.id ? 'selected' : ''}
@@ -269,11 +289,7 @@ function FlowViewer() {
                       <span className="badge">No</span>
                     )}
                   </td>
-                  <td>
-                    {flow.tor_confidence !== null && flow.tor_confidence !== undefined
-                      ? (flow.tor_confidence * 100).toFixed(4) + '%'
-                      : 'N/A'}
-                  </td>
+                  <td>{formatPct(flow.tor_confidence, 4)}</td>
                   <td>
                     <button
                       className="btn btn-primary btn-sm btn-stable"
@@ -317,7 +333,7 @@ function FlowViewer() {
             <span>Page {page + 1}</span>
             <button
               className="btn"
-              disabled={flows.length < pageSize}
+              disabled={(page + 1) * pageSize >= sortedFlows.length}
               onClick={() => setPage(p => p + 1)}
             >
               Next

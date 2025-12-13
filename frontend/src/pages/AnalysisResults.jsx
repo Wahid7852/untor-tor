@@ -3,6 +3,7 @@ import axios from 'axios'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
+import { formatPct, formatNum } from '../utils/format'
 
 const API_BASE = '/api/v1'
 
@@ -252,26 +253,14 @@ function AnalysisResults() {
                       </div>
                     ) : 'N/A'}
                   </td>
-                  <td>
-                    {result.path_confidence !== null
-                      ? (result.path_confidence * 100).toFixed(4) + '%'
-                      : 'N/A'}
-                  </td>
-                  <td>
-                    {result.guard_confidence !== null
-                      ? (result.guard_confidence * 100).toFixed(4) + '%'
-                      : 'N/A'}
-                  </td>
-                  <td>
-                    {result.exit_match_score !== null
-                      ? result.exit_match_score.toFixed(4)
-                      : 'N/A'}
-                  </td>
+                  <td>{formatPct(result.path_confidence, 4)}</td>
+                  <td>{formatPct(result.guard_confidence, 4)}</td>
+                  <td>{formatNum(result.exit_match_score, 4)}</td>
                   <td>
                     {result.device_attribution_confidence !== null && result.device_attribution_confidence !== undefined ? (
                       <div>
                         <span className={result.device_attribution_confidence > 0.6 ? 'badge badge-tor' : 'badge'}>
-                          {(result.device_attribution_confidence * 100).toFixed(4)}%
+                          {formatPct(result.device_attribution_confidence, 4)}
                         </span>
                         {result.side_channel_correlation && result.side_channel_correlation.probable_same_device && (
                           <span className="badge" style={{marginLeft: '5px', backgroundColor: '#e74c3c'}}>
