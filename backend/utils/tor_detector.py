@@ -1,6 +1,3 @@
-"""
-Utility to detect if Tor is running on the system
-"""
 import subprocess
 import socket
 import os

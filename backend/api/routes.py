@@ -1,6 +1,3 @@
-"""
-API routes for Tor analysis system
-"""
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession

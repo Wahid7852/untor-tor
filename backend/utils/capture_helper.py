@@ -1,6 +1,3 @@
-"""
-Helper utilities for packet capture
-"""
 import os
 import subprocess
 import sys

@@ -1,6 +1,3 @@
-"""
-Timing correlation engine using DTW and relay matching
-"""
 import numpy as np
 try:
     from scipy.spatial.distance import euclidean

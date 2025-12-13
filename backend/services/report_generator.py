@@ -1,29 +1,23 @@
-"""
-PDF report generator for analysis results
-"""
-from reportlab.lib.pagesizes import letter, A4
+from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import inch
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER, TA_LEFT
+from reportlab.lib.enums import TA_CENTER
 from typing import List, Dict, Optional
-from database.models import AnalysisResult, Flow, Relay
+from database.models import AnalysisResult
 from datetime import datetime
 from app.services.digital_signature import DigitalSignature
 import json
-import os
 
 
 class ReportGenerator:
-    """Generate PDF reports for analysis results"""
     
     def __init__(self):
         self.styles = getSampleStyleSheet()
         self._setup_custom_styles()
     
     def _setup_custom_styles(self):
-        """Setup custom paragraph styles"""
         self.styles.add(ParagraphStyle(
             name='CustomTitle',
             parent=self.styles['Heading1'],

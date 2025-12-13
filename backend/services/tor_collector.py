@@ -1,7 +1,3 @@
-"""
-Tor network data collector
-Fetches consensus, Onionoo data, and relay descriptors
-"""
 import aiohttp
 import asyncio
 from datetime import datetime, timezone

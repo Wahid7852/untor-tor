@@ -1,6 +1,3 @@
-"""
-File size utility functions
-"""
 def format_file_size(size_bytes: int) -> str:
     """Format file size in human-readable format"""
     if size_bytes < 1024:

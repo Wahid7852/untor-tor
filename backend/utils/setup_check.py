@@ -1,7 +1,3 @@
-"""
-System setup and health check utility
-Checks if all dependencies and configurations are correct
-"""
 import asyncio
 import sys
 import os
