@@ -3,6 +3,7 @@ import axios from 'axios'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
 import RefreshProgressModal from '../components/RefreshProgressModal'
 import './Dashboard.css'
+import { useNavigate } from 'react-router-dom'
 
 const API_BASE = '/api/v1'
 
@@ -15,8 +16,10 @@ function Dashboard() {
   const [captureStatus, setCaptureStatus] = useState(null)
   const [interfaces, setInterfaces] = useState([])
   const [selectedInterface, setSelectedInterface] = useState(null)
+  const [savedPcap, setSavedPcap] = useState(null)
   const [torStatus, setTorStatus] = useState(null)
   const [refreshProgress, setRefreshProgress] = useState({ isOpen: false, progress: 0, phase: 'initializing', message: '' })
+  const navigate = useNavigate()
 
   useEffect(() => {
     fetchStats()
@@ -79,10 +82,9 @@ function Dashboard() {
   const fetchInterfaces = async () => {
     try {
       const response = await axios.get(`${API_BASE}/network-interfaces`)
-      setInterfaces(response.data.interfaces || [])
-      if (response.data.interfaces && response.data.interfaces.length > 0) {
-        setSelectedInterface(response.data.interfaces[0])
-      }
+      const list = response.data.interfaces || []
+      setInterfaces(list)
+      setSelectedInterface('')
       // Also get Tor status from this endpoint
       if (response.data.tor_running !== undefined) {
         setTorStatus({
@@ -152,52 +154,27 @@ function Dashboard() {
     try {
       setCapturing(true)
       setUploadResult(null)
+      setSavedPcap(null)
       
-      // Always use 60 seconds
-      const response = await axios.post(`${API_BASE}/auto-capture-and-analyze`, {
-        duration: 60,  // Always 60 seconds
+      const response = await axios.post(`${API_BASE}/start-live-capture`, {
+        duration: duration,
         interface: selectedInterface
       })
       
-      setUploadResult({
-        success: true,
-        message: `Started capturing Tor traffic for 60 seconds...`
-      })
+      if (response.data.success) {
+        setUploadResult({
+          success: true,
+          message: response.data.message || `Started capturing Tor traffic for ${duration} seconds...`
+        })
+      } else {
+        setUploadResult({
+          success: false,
+          message: response.data.message || 'Failed to start capture.'
+        })
+      }
       
-      // Poll for completion
-      const checkInterval = setInterval(async () => {
-        const statusResponse = await axios.get(`${API_BASE}/live-capture-status`)
-        if (!statusResponse.data.capturing) {
-          clearInterval(checkInterval)
-          setCapturing(false)
-          
-          // Stop capture and get file location (no auto-processing)
-          try {
-            const stopResponse = await axios.post(`${API_BASE}/stop-live-capture`)
-            if (stopResponse.data.success) {
-              const filename = stopResponse.data.pcap_filename || 'captured file'
-              const location = stopResponse.data.pcap_absolute_path || stopResponse.data.pcap_path
-              setUploadResult({
-                success: true,
-                message: `Capture complete! PCAP saved: ${filename}\nLocation: ${location}\n\nUpload this file manually to analyze.`
-              })
-            }
-          } catch (error) {
-            setUploadResult({
-              success: false,
-              message: 'Error stopping capture: ' + (error.response?.data?.detail || error.message)
-            })
-          }
-        }
-      }, 2000)
-      
-      // Stop polling after duration + buffer
-      setTimeout(() => {
-        clearInterval(checkInterval)
-        if (capturing) {
-          stopLiveCapture()
-        }
-      }, (duration + 10) * 1000)
+      // The backend handles stopping after duration, so we just poll for status
+      // The checkCaptureStatus useEffect will handle updates
       
     } catch (error) {
       setCapturing(false)
@@ -207,24 +184,29 @@ function Dashboard() {
       })
     }
   }
-  
+
   const stopLiveCapture = async () => {
     try {
       const response = await axios.post(`${API_BASE}/stop-live-capture`)
       setCapturing(false)
       
       if (response.data.success) {
-        const filename = response.data.pcap_filename || 'captured file'
-        const location = response.data.pcap_absolute_path || response.data.pcap_path || response.data.file_location
         setUploadResult({
           success: true,
-          message: `Capture stopped! PCAP saved: ${filename}\nLocation: ${location}\n\nUpload this file manually to analyze.`
+          message: response.data.message || 'Capture stopped!'
         })
+        if (response.data.pcap_path) {
+          setSavedPcap({
+            path: response.data.pcap_path,
+            filename: response.data.pcap_filename
+          })
+        }
       } else {
         setUploadResult({
           success: false,
-          message: response.data.message || 'Capture stopped but file not found'
+          message: response.data.message || 'Failed to stop capture.'
         })
+        setSavedPcap(null)
       }
     } catch (error) {
       setCapturing(false)
@@ -232,6 +214,7 @@ function Dashboard() {
         success: false,
         message: 'Error stopping capture: ' + (error.response?.data?.detail || error.message)
       })
+      setSavedPcap(null)
     }
   }
   
@@ -299,11 +282,6 @@ function Dashboard() {
         success: true,
         message: `Uploaded successfully! Extracted ${response.data.flows_extracted} flows, detected ${response.data.tor_flows_detected} Tor flows.`
       })
-
-      // Trigger analysis
-      if (response.data.tor_flows_detected > 0) {
-        await axios.post(`${API_BASE}/analyze-all`)
-      }
 
       fetchStats()
     } catch (error) {
@@ -437,17 +415,18 @@ function Dashboard() {
                   <label style={{ display: 'block', marginBottom: '5px' }}>
                     Network Interface:
                   </label>
-                  <select
-                    value={selectedInterface || ''}
-                    onChange={(e) => setSelectedInterface(e.target.value)}
-                    style={{ padding: '8px', width: '100%', maxWidth: '300px' }}
-                  >
-                    {interfaces.map(iface => (
-                      <option key={iface} value={iface}>{iface}</option>
-                    ))}
-                  </select>
-                </div>
-              )}
+                <select
+                  value={selectedInterface || ''}
+                  onChange={(e) => setSelectedInterface(e.target.value)}
+                  style={{ padding: '8px', width: '100%', maxWidth: '300px' }}
+                >
+                  <option value="">Auto Detect (Recommended)</option>
+                  {interfaces.map(iface => (
+                    <option key={iface.scapy_name} value={iface.scapy_name}>{iface.friendly_name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
               
               <div style={{ marginBottom: '15px' }}>
                 <label style={{ display: 'block', marginBottom: '5px' }}>
@@ -493,6 +472,19 @@ function Dashboard() {
               >
                 Stop Capture
               </button>
+              
+              {savedPcap && (
+                <div style={{ marginTop: '15px' }}>
+                  <a
+                    href={savedPcap.path}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-secondary"
+                  >
+                    Download PCAP ({savedPcap.filename})
+                  </a>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -535,33 +527,14 @@ function Dashboard() {
           <div className="actions-grid">
             <button
               className="btn btn-primary btn-stable"
-              onClick={async (e) => {
-                const button = e.target
-                const originalText = button.textContent
-                try {
-                  button.disabled = true
-                  button.textContent = 'Analyzing...'
-                  
-                  const response = await axios.post(`${API_BASE}/analyze-all`)
-                  
-                  button.textContent = originalText
-                  button.disabled = false
-                  
-                  alert(`Analysis complete!\n\nTotal flows: ${response.data.total_flows || 0}\nAnalyzed: ${response.data.analyzed || 0}\n\nCheck Analysis Results page for details.`)
-                  fetchStats()
-                } catch (error) {
-                  button.disabled = false
-                  button.textContent = originalText
-                  alert('Error starting analysis: ' + (error.response?.data?.detail || error.message))
-                }
-              }}
+              onClick={() => navigate('/flows')}
             >
-              Analyze All Flows
+              Analyze Flows
             </button>
             <button
               className="btn btn-danger"
               onClick={async (e) => {
-                const button = e.target
+                const button = e.currentTarget
                 const originalText = button.textContent
                 
                 // Confirmation dialog
@@ -598,7 +571,7 @@ function Dashboard() {
             <button
               className="btn btn-success"
               onClick={async (e) => {
-                const button = e.target
+                const button = e.currentTarget
                 const originalText = button.textContent
                 try {
                   button.disabled = true

@@ -14,6 +14,11 @@
   padding: 20px;
   margin-bottom: 20px;
   box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+  transition: box-shadow 0.2s ease, transform 0.15s ease;
+}
+.card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px rgba(0,0,0,0.18);
 }
 
 .card h2 {
@@ -32,6 +37,9 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
+}
+.btn:hover {
+  transform: translateY(-0.5px) scale(1.02);
 }
 
 .btn-primary {
@@ -204,4 +212,3 @@
     padding: 6px;
   }
 }
-

@@ -1,6 +1,22 @@
 .dashboard {
   min-height: 100vh;
 }
+.dashboard h1 {
+  position: relative;
+  display: inline-block;
+  padding-bottom: 6px;
+}
+.dashboard h1::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  border-radius: 3px;
+  background: linear-gradient(90deg, var(--primary), var(--success), var(--accent));
+  opacity: 0.4;
+}
 
 .stats-grid {
   display: grid;
@@ -15,6 +31,11 @@
   padding: 20px;
   box-shadow: 0 2px 4px rgba(0,0,0,0.1);
   text-align: center;
+  transition: transform 0.15s ease, box-shadow 0.2s ease;
+}
+.stat-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 8px 20px rgba(0,0,0,0.18);
 }
 
 .stat-card h3 {

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import axios from 'axios'
-import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, ReferenceLine } from 'recharts'
 import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
 import { formatPct, formatNum } from '../utils/format'
@@ -13,6 +13,9 @@ function AnalysisResults() {
   const [loading, setLoading] = useState(true)
   const [selectedResult, setSelectedResult] = useState(null)
   const [pathLoading, setPathLoading] = useState(false)
+  const [pathError, setPathError] = useState(null)
+  const [sortKey, setSortKey] = useState(null)
+  const [sortDir, setSortDir] = useState('asc')
   const location = useLocation()
   const params = new URLSearchParams(location.search)
   const flowQuery = params.get('flow_id')
@@ -49,10 +52,17 @@ function AnalysisResults() {
     try {
       setPathLoading(true)
       setSelectedResult(null)
+      setPathError(null)
       const response = await axios.get(`${API_BASE}/reconstruct-path/${flowId}?t=${Date.now()}`)
-      setSelectedResult(response.data)
+      const data = response.data
+      if (data && data.path) {
+        setSelectedResult(data)
+      } else {
+        setPathError('Path not available for this flow')
+      }
     } catch (error) {
-      alert('Error fetching path: ' + error.message)
+      const msg = error.response?.data?.detail || error.message || 'Unknown error'
+      setPathError('Error fetching path: ' + msg)
     } finally {
       setPathLoading(false)
     }
@@ -69,8 +79,7 @@ function AnalysisResults() {
           <h1>Analysis Results</h1>
           <div className="card">
             <p style={{ padding: '20px', textAlign: 'center', color: '#666' }}>
-              No analysis results yet. Go to Flow Viewer and click "Analyze" on individual flows, 
-              or use "Analyze All Flows" from the Dashboard to analyze all Tor flows.
+              No analysis results yet. Go to Flow Viewer and click "Analyze" on individual flows.
             </p>
           </div>
         </div>
@@ -88,6 +97,9 @@ function AnalysisResults() {
     name: g.nickname || g.fingerprint.substring(0, 8),
     probability: (g.posterior_probability || 0) * 100
   }))
+  const avgConfidence = confidenceData.length
+    ? confidenceData.reduce((sum, d) => sum + (isNaN(d.confidence) ? 0 : d.confidence), 0) / confidenceData.length
+    : 0
 
   const topResult = results.reduce((best, r) => {
     if (best === null) return r
@@ -104,8 +116,6 @@ function AnalysisResults() {
     if (br.device_attribution_confidence !== undefined) parts.push(`device clues ${(br.device_attribution_confidence * 100).toFixed(2)}%`)
     return parts.join(' • ')
   })()
-  const [sortKey, setSortKey] = useState(null)
-  const [sortDir, setSortDir] = useState('asc')
   const sortedResults = [...results].sort((a, b) => {
     if (!sortKey) return 0
     const av = a[sortKey] ?? ''
@@ -199,15 +209,49 @@ function AnalysisResults() {
 
         <div className="card">
           <h2>Confidence Evolution</h2>
+          <div style={{ marginBottom: 8, color: '#666' }}>
+            Confidence reflects how strongly we believe the reconstructed path matches the observed flow.
+          </div>
           <ResponsiveContainer width="100%" height={300}>
             <LineChart data={confidenceData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="flow" />
-              <YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
-              <Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
-              <Legend />
-              <Line type="monotone" dataKey="confidence" stroke="#3498db" name="Path Confidence %" />
-              <Line type="monotone" dataKey="guard_confidence" stroke="#e74c3c" name="Guard Confidence %" />
+              <defs>
+                <linearGradient id="confGradient" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stopColor="#3498db" />
+                  <stop offset="100%" stopColor="#2ecc71" />
+                </linearGradient>
+                <linearGradient id="guardGradient" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0%" stopColor="#e74c3c" />
+                  <stop offset="100%" stopColor="#f39c12" />
+                </linearGradient>
+              </defs>
+              <CartesianGrid strokeDasharray="4 4" stroke="#eee" />
+              <XAxis dataKey="flow" tick={{ fill: '#666' }} />
+              <YAxis tick={{ fill: '#666' }} tickFormatter={(v) => `${v.toFixed(2)}%`} />
+              <Tooltip
+                formatter={(value, name) => [`${Number(value).toFixed(2)}%`, name]}
+                contentStyle={{ background: '#fff', border: '1px solid #ddd', borderRadius: 6 }}
+                labelStyle={{ color: '#333' }}
+              />
+              <Legend verticalAlign="top" height={36} />
+              <ReferenceLine y={avgConfidence} stroke="#999" strokeDasharray="3 3" label={{ value: `Avg ${(avgConfidence).toFixed(2)}%`, position: 'right', fill: '#666' }} />
+              <Line
+                type="monotone"
+                dataKey="confidence"
+                stroke="url(#confGradient)"
+                strokeWidth={3}
+                dot={{ r: 4, stroke: '#3498db', strokeWidth: 2 }}
+                activeDot={{ r: 6 }}
+                name="Path Confidence %"
+              />
+              <Line
+                type="monotone"
+                dataKey="guard_confidence"
+                stroke="url(#guardGradient)"
+                strokeWidth={3}
+                dot={{ r: 4, stroke: '#e74c3c', strokeWidth: 2 }}
+                activeDot={{ r: 6 }}
+                name="Guard Confidence %"
+              />
             </LineChart>
           </ResponsiveContainer>
         </div>
@@ -291,6 +335,11 @@ function AnalysisResults() {
           <div className="card">
             <h2>Reconstructed Path</h2>
             {pathLoading && <div className="loading">Loading path...</div>}
+            {pathError && (
+              <div className="error" style={{ padding: '10px', marginBottom: '10px' }}>
+                {pathError}
+              </div>
+            )}
             {selectedResult && (
             <>
             <div className="immersive-path" key={selectedResult.flow_id}>
@@ -372,6 +421,10 @@ function AnalysisResults() {
 
         <div className="card">
           <h2>Guard Probability Estimates</h2>
+          <div style={{ marginBottom: 8, color: '#666' }}>
+            These are the top guard nodes ranked by posterior probability based on observed flows and routing models.
+            Confidence reflects how strong the evidence is. Supporting flows shows how many flows contributed to the estimate.
+          </div>
           <table className="table">
             <thead>
               <tr>
