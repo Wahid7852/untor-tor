@@ -90,7 +90,11 @@ def get_recommended_interface() -> str:
         interfaces = scapy.get_if_list()
         
         # Prefer active interfaces
-        preferred = ['eth0', 'wlan0', 'enp0s3', 'ens33', 'eth1', 'en0', 'Ethernet', 'Wi-Fi', 'Ethernet 2', 'WLAN', 'Local Area Connection']
+        preferred = [
+            'eth0', 'wlan0', 'enp0s3', 'ens33', 'eth1', 'en0',
+            'Ethernet', 'Ethernet 2', 'Ethernet 3',
+            'Wi-Fi', 'WiFi', 'WLAN', 'Local Area Connection'
+        ]
         for pref in preferred:
             if pref in interfaces:
                 return pref
