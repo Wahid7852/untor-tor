@@ -365,8 +365,10 @@ async def clear_all_flows(
         count_result = await db.execute(select(func.count(Flow.id)))
         total_count = count_result.scalar() or 0
         
-        delete_stmt = delete(Flow)
-        await db.execute(delete_stmt)
+        # Delete dependent analysis results and guard estimates first to satisfy FK constraints
+        await db.execute(delete(AnalysisResult))
+        await db.execute(delete(GuardEstimate))
+        await db.execute(delete(Flow))
         await db.commit()
         
         return {
