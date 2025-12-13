@@ -41,7 +41,8 @@ class Settings(BaseSettings):
     # Tor data sources
     TOR_CONSENSUS_URL: str = "https://collector.torproject.org/recent/relay-descriptors/consensus"
     ONIONOO_URL: str = "https://onionoo.torproject.org"
-    TOR_REFRESH_INTERVAL: int = 3600  # seconds
+    TOR_REFRESH_INTERVAL: int = 21600  # seconds (default 6 hours)
+    ENABLE_BACKGROUND_REFRESH: bool = True
     
     # ML settings
     ML_MODEL_PATH: str = "models/tor_classifier.pkl"

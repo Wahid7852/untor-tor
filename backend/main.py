@@ -43,8 +43,9 @@ async def lifespan(app: FastAPI):
             db.add(admin)
             await db.commit()
     
-    # Start background workers for periodic refreshes (optional - uncomment if needed)
-    # asyncio.create_task(start_tor_refresh_worker())
+    # Start background workers for periodic refreshes (silent mode)
+    if settings.ENABLE_BACKGROUND_REFRESH:
+        asyncio.create_task(start_tor_refresh_worker())
     
     async def initial_refresh_and_warmup():
         collector = TorCollector()

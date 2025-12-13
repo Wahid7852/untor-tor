@@ -15,7 +15,7 @@ function Layout({ children }) {
       try {
         const data = JSON.parse(event.data)
         if (data.type === 'stats') {
-          if (data.refresh_status === 'running' && data.refresh_progress) {
+          if (data.refresh_status === 'running' && data.refresh_progress && data.refresh_mode === 'manual') {
             setOverlay({
               message: 'Refreshing Tor network data…',
               percent: data.refresh_progress.percent || 0,

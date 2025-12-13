@@ -797,6 +797,14 @@ async def refresh_tor_data():
     """Manually refresh Tor network data (forces refresh regardless of cache)"""
     try:
         print("Starting manual Tor data refresh (forced)...")
+        # Mark mode as manual to show overlay
+        from database.connection import get_redis
+        redis = await get_redis()
+        if redis:
+            try:
+                await redis.set("tor:refresh:mode", "manual")
+            except Exception:
+                pass
         await tor_collector.collect_all(force=True)
         await tor_collector.cache_consensus()
         
@@ -809,6 +817,12 @@ async def refresh_tor_data():
                 await redis_client.delete("tor:relays:ip_addresses")
                 print("Cleared Tor data caches")
             except:
+                pass
+        
+        if redis:
+            try:
+                await redis.delete("tor:refresh:mode")
+            except Exception:
                 pass
         
         from database.connection import AsyncSessionLocal
@@ -1167,6 +1181,7 @@ async def websocket_endpoint(websocket: WebSocket):
                     try:
                         refresh_status = await redis.get("tor:refresh:status")
                         refresh_progress = await redis.get("tor:refresh:progress")
+                        refresh_mode = await redis.get("tor:refresh:mode")
                     except Exception:
                         pass
                 else:
@@ -1175,9 +1190,11 @@ async def websocket_endpoint(websocket: WebSocket):
                         state = TorCollector.get_refresh_state()
                         refresh_status = state.get("status")
                         refresh_progress = state.get("progress")
+                        refresh_mode = None
                     except Exception:
                         refresh_status = None
                         refresh_progress = None
+                        refresh_mode = None
                 payload = {
                     "type": "stats",
                     "total_flows": flow_count,
@@ -1195,6 +1212,8 @@ async def websocket_endpoint(websocket: WebSocket):
                             payload["refresh_progress"] = {"raw": refresh_progress}
                     else:
                         payload["refresh_progress"] = refresh_progress
+                if refresh_mode:
+                    payload["refresh_mode"] = refresh_mode if isinstance(refresh_mode, str) else str(refresh_mode)
                 await websocket.send_json(payload)
     
     except WebSocketDisconnect:
