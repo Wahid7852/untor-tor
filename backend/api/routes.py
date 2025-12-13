@@ -324,7 +324,8 @@ async def get_flows(
     skip: int = 0,
     limit: int = 100,
     tor_only: bool = False,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
 ):
     """Get flows with pagination"""
     query = select(Flow)
@@ -337,7 +338,7 @@ async def get_flows(
     result = await db.execute(query)
     flows = list(result.scalars().all())
     
-    return {
+    payload = {
         "flows": [
             {
                 "id": f.id,
@@ -354,6 +355,25 @@ async def get_flows(
         ],
         "total": len(flows)
     }
+    import json, hashlib
+    raw = json.dumps(payload).encode("utf-8")
+    etag = hashlib.md5(raw).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = "public, max-age=60"
+    try:
+        last_mod_dt = None
+        for f in flows:
+            if f.start_time and (last_mod_dt is None or f.start_time > last_mod_dt):
+                last_mod_dt = f.start_time
+        if last_mod_dt:
+            resp.headers["Last-Modified"] = last_mod_dt.isoformat()
+    except Exception:
+        pass
+    return resp
 
 
 @router.delete("/flows/clear-all")

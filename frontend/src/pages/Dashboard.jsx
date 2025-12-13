@@ -20,12 +20,14 @@ function Dashboard() {
   const [torStatus, setTorStatus] = useState(null)
   const [refreshProgress, setRefreshProgress] = useState({ isOpen: false, progress: 0, phase: 'initializing', message: '' })
   const navigate = useNavigate()
+  const [chartsReady, setChartsReady] = useState(false)
 
   useEffect(() => {
     fetchStats()
     fetchInterfaces()
     checkCaptureStatus()
     fetchTorStatus()
+    const chartTimer = setTimeout(() => setChartsReady(true), 300)
     
     // Set up WebSocket connection
     const ws = new WebSocket('ws://localhost:8000/api/v1/ws')
@@ -76,6 +78,7 @@ function Dashboard() {
     return () => {
       ws.close()
       clearInterval(statusInterval)
+      clearTimeout(chartTimer)
     }
   }, [capturing])
   
@@ -510,16 +513,22 @@ function Dashboard() {
 
         <div className="card">
           <h2>Flow Statistics</h2>
-          <ResponsiveContainer width="100%" height={300}>
-            <BarChart data={chartData}>
-              <CartesianGrid strokeDasharray="3 3" />
-              <XAxis dataKey="name" />
-              <YAxis />
-              <Tooltip />
-              <Legend />
-              <Bar dataKey="value" fill="#3498db" />
-            </BarChart>
-          </ResponsiveContainer>
+          {chartsReady ? (
+            <ResponsiveContainer width="100%" height={300}>
+              <BarChart data={chartData}>
+                <CartesianGrid strokeDasharray="3 3" />
+                <XAxis dataKey="name" />
+                <YAxis />
+                <Tooltip />
+                <Legend />
+                <Bar dataKey="value" fill="#3498db" />
+              </BarChart>
+            </ResponsiveContainer>
+          ) : (
+            <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
+              Preparing chart…
+            </div>
+          )}
         </div>
 
         <div className="card">
