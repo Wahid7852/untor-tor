@@ -505,6 +505,8 @@ async def get_relay_map(
     max_nodes: int = 300,
     type: Optional[str] = None,
     q: Optional[str] = None,
+    country: Optional[str] = None,
+    tier: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     request: Request = None
 ):
@@ -514,8 +516,8 @@ async def get_relay_map(
     
     # Build cache key with params
     cache_key = "tor:relay_map"
-    if type or q or max_nodes:
-        cache_key = f"tor:relay_map:{type or 'all'}:{max_nodes}:{(q or '').strip()[:24]}"
+    if type or q or country or tier or max_nodes:
+        cache_key = f"tor:relay_map:{type or 'all'}:{max_nodes}:{(country or (q or '').strip()[:24] or '')}:{tier or ''}"
     
     if redis_client:
         try:
@@ -551,6 +553,8 @@ async def get_relay_map(
         base_query = base_query.where(Relay.is_exit == True)
     elif type == "guard":
         base_query = base_query.where(Relay.is_guard == True)
+    if country:
+        base_query = base_query.where(Relay.country == country.upper())
     # Prefer valid relays
     query_valid = base_query.where(Relay.is_valid == True)
     result = await db.execute(query_valid)
@@ -566,6 +570,18 @@ async def get_relay_map(
         ql = q.lower().strip()
         relays = [r for r in relays if (r.nickname and ql in r.nickname.lower()) or (r.ip_address and ql in r.ip_address.lower()) or (ql in r.id.lower())]
     
+    # Apply bandwidth tier filter
+    if tier:
+        try:
+            relays.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
+            if tier.startswith("top"):
+                try:
+                    n = int(tier.replace("top", ""))
+                except Exception:
+                    n = max_nodes
+                relays = relays[:max(1, min(n, len(relays)))]
+        except Exception:
+            pass
     # Limit max nodes by bandwidth if present
     if isinstance(max_nodes, int) and max_nodes > 0 and len(relays) > max_nodes:
         try:
@@ -785,6 +801,40 @@ async def get_guard_estimates(
     except Exception:
         pass
     return resp
+
+@router.get("/relay-countries")
+async def get_relay_countries(
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
+):
+    """Return distinct relay countries with counts"""
+    try:
+        from sqlalchemy import select, func
+        result = await db.execute(
+            select(Relay.country, func.count(Relay.id))
+            .where(Relay.country.isnot(None))
+            .group_by(Relay.country)
+            .order_by(func.count(Relay.id).desc())
+        )
+        rows = result.all()
+        payload = {
+            "countries": [{"code": (c or "Unknown"), "count": int(cnt)} for c, cnt in rows],
+            "total": len(rows)
+        }
+        import json, hashlib
+        raw = json.dumps(payload).encode("utf-8")
+        etag = hashlib.md5(raw).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        resp = JSONResponse(content=payload)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=600, stale-while-revalidate=600"
+        from datetime import datetime
+        resp.headers["Last-Modified"] = datetime.utcnow().isoformat()
+        return resp
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error getting relay countries: {str(e)}")
 
 
 @router.get("/reconstruct-path/{flow_id}")

@@ -13,6 +13,9 @@ function TorMap() {
   const svgRef = useRef()
   const [selectedType, setSelectedType] = useState('all')
   const [search, setSearch] = useState('')
+  const [selectedCountry, setSelectedCountry] = useState('')
+  const [selectedTier, setSelectedTier] = useState('')
+  const [countries, setCountries] = useState([])
   const [maxNodes, setMaxNodes] = useState(200)
   // Layout knobs (not exposed in UI)
   const [chargeStrength] = useState(-50)
@@ -27,7 +30,19 @@ function TorMap() {
       fetchRelays()
     }, 250)
     return () => clearTimeout(t)
-  }, [selectedType, search, maxNodes])
+  }, [selectedType, search, maxNodes, selectedCountry, selectedTier])
+
+  useEffect(() => {
+    const loadCountries = async () => {
+      try {
+        const response = await axios.get(`${API_BASE}/relay-countries`, { validateStatus: s => (s >= 200 && s < 300) || s === 304 })
+        if (response.data && Array.isArray(response.data.countries)) {
+          setCountries(response.data.countries)
+        }
+      } catch {}
+    }
+    loadCountries()
+  }, [])
 
   useEffect(() => {
     if (relays.length > 0) {
@@ -39,7 +54,7 @@ function TorMap() {
     setLoading(true)
     setIsRefreshing(true)
     try {
-      const cacheKey = JSON.stringify({ maxNodes, selectedType, q: (search || '').trim() })
+      const cacheKey = JSON.stringify({ maxNodes, selectedType, q: (search || '').trim(), country: selectedCountry || '', tier: selectedTier || '' })
       const now = Date.now()
       const cached = cacheRef.current.get(cacheKey)
       if (cached && (now - cached.timestamp) < CACHE_TTL_MS) {
@@ -56,6 +71,8 @@ function TorMap() {
         const params = { max_nodes: maxNodes }
         if (selectedType && selectedType !== 'all') params.type = selectedType
         if (search && search.trim()) params.q = search.trim()
+        if (selectedCountry) params.country = selectedCountry
+        if (selectedTier) params.tier = selectedTier
         const et = etagRef.current.get(`map:${JSON.stringify(params)}`)
         const mapResponse = await axios.get(`${API_BASE}/relays/map`, { 
           params,
@@ -397,6 +414,24 @@ function TorMap() {
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="e.g. guard, 1.2.3.4, fingerprint"
                 />
+              </label>
+              <label>
+                Country
+                <select value={selectedCountry} onChange={(e) => setSelectedCountry(e.target.value)}>
+                  <option value="">All</option>
+                  {countries.slice(0, 30).map(c => (
+                    <option key={c.code} value={c.code}>{c.code} ({c.count})</option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Bandwidth tier
+                <select value={selectedTier} onChange={(e) => setSelectedTier(e.target.value)}>
+                  <option value="">None</option>
+                  <option value="top100">Top 100</option>
+                  <option value="top200">Top 200</option>
+                  <option value="top300">Top 300</option>
+                </select>
               </label>
               <label>
                 Max nodes: {maxNodes}

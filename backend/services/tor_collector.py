@@ -722,21 +722,19 @@ class TorCollector:
             
             try:
                 types = [None, "guard", "exit"]
-                max_nodes = 200
+                sizes = [100, 200, 300]
                 from sqlalchemy import select, func
                 result_valid_all = await db.execute(select(Relay).where(Relay.is_valid == True))
                 all_relays = list(result_valid_all.scalars().all())
-                for t in types:
-                    if t == "guard":
-                        base = [r for r in all_relays if r.is_guard]
-                    elif t == "exit":
-                        base = [r for r in all_relays if r.is_exit]
-                    else:
-                        base = all_relays
-                    base.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
-                    rel_slice = base[:max_nodes]
+                # Preload recent analysis results once
+                from database.models import AnalysisResult
+                ar_result = await db.execute(
+                    select(AnalysisResult).order_by(AnalysisResult.analysis_timestamp.desc()).limit(500)
+                )
+                analysis_list = list(ar_result.scalars().all())
+                def build_map(rel_subset):
                     nodes = []
-                    for r in rel_slice:
+                    for r in rel_subset:
                         node_type = "middle"
                         if r.is_guard:
                             node_type = "guard"
@@ -754,11 +752,7 @@ class TorCollector:
                     id_set = {n["id"] for n in nodes}
                     edges = []
                     seen = set()
-                    from database.models import AnalysisResult
-                    ar_result = await db.execute(
-                        select(AnalysisResult).order_by(AnalysisResult.analysis_timestamp.desc()).limit(500)
-                    )
-                    analysis_list = list(ar_result.scalars().all())
+                    # Build edges from already-fetched analysis_list
                     for ar in analysis_list:
                         src = ar.guard_fingerprint
                         dst = ar.exit_fingerprint
@@ -773,12 +767,41 @@ class TorCollector:
                                     "confidence": float(c) if c is not None else 0.7
                                 })
                                 seen.add(key)
-                    map_data = {
+                    return {
                         "nodes": nodes,
                         "edges": edges,
-                        "total": len(base)
+                        "total": len(rel_subset)
                     }
-                    cache_key = f"tor:relay_map:{t or 'all'}:{max_nodes}:"
+                # Types and sizes
+                for t in types:
+                    if t == "guard":
+                        base = [r for r in all_relays if r.is_guard]
+                    elif t == "exit":
+                        base = [r for r in all_relays if r.is_exit]
+                    else:
+                        base = all_relays
+                    base.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
+                    for n in sizes:
+                        map_data = build_map(base[:min(n, len(base))])
+                        cache_key = f"tor:relay_map:{t or 'all'}:{n}::"
+                        await redis.setex(cache_key, 1800, json.dumps(map_data))
+                # Bandwidth tiers: top100/top200/top300
+                sorted_all = sorted(all_relays, key=lambda r: (r.bandwidth or 0), reverse=True)
+                for n in sizes:
+                    map_data = build_map(sorted_all[:min(n, len(sorted_all))])
+                    cache_key = f"tor:relay_map:all:{n}::top{n}"
+                    await redis.setex(cache_key, 1800, json.dumps(map_data))
+                # Top countries by count (limit 10)
+                country_counts = {}
+                for r in all_relays:
+                    c = (r.country or "Unknown")
+                    country_counts[c] = country_counts.get(c, 0) + 1
+                top_countries = sorted(country_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+                for code, _cnt in top_countries:
+                    subset = [r for r in all_relays if (r.country or "Unknown") == code]
+                    subset.sort(key=lambda r: (r.bandwidth or 0), reverse=True)
+                    map_data = build_map(subset[:min(300, len(subset))])
+                    cache_key = f"tor:relay_map:all:300:{code}:"
                     await redis.setex(cache_key, 1800, json.dumps(map_data))
             except Exception:
                 pass
