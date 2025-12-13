@@ -23,6 +23,27 @@ class TorCollector:
         self.onionoo_url = settings.ONIONOO_URL
         # Prevent concurrent refreshes that can deadlock the DB or Redis
         self.refresh_lock = asyncio.Lock()
+        # In-memory fallback for progress if Redis is not available
+        global _refresh_state
+        if '_refresh_state' not in globals():
+            _refresh_state = {"status": None, "progress": None}
+    
+    @staticmethod
+    def set_refresh_status(status: str):
+        global _refresh_state
+        _refresh_state["status"] = status
+    
+    @staticmethod
+    def set_refresh_progress(percent: int, phase: str, message: Optional[str] = None):
+        global _refresh_state
+        _refresh_state["progress"] = {"percent": percent, "phase": phase}
+        if message:
+            _refresh_state["progress"]["message"] = message
+    
+    @staticmethod
+    def get_refresh_state():
+        global _refresh_state
+        return _refresh_state or {"status": None, "progress": None}
     
     async def _get_redis(self):
         return await dbconn.get_redis()
@@ -99,6 +120,9 @@ class TorCollector:
                     await redis.set("tor:refresh:progress", json.dumps({"percent": 0, "phase": "fetch"}))
                 except Exception:
                     pass
+            else:
+                TorCollector.set_refresh_status("running")
+                TorCollector.set_refresh_progress(0, "fetch")
             try:
                 # Guard against long hangs: hard timeout for the whole fetch/store cycle
                 relay_count = await asyncio.wait_for(self.collect_onionoo(), timeout=600)
@@ -110,6 +134,9 @@ class TorCollector:
                         await redis.set("tor:refresh:progress", json.dumps({"percent": 0, "phase": "error", "message": "Timed out fetching Tor data"}))
                     except Exception:
                         pass
+                else:
+                    TorCollector.set_refresh_status("error")
+                    TorCollector.set_refresh_progress(0, "error", "Timed out fetching Tor data")
                 return
             
             if relay_count and relay_count > 0:
@@ -125,6 +152,9 @@ class TorCollector:
                     await redis.set("tor:refresh:status", "complete")
                 except Exception:
                     pass
+            else:
+                TorCollector.set_refresh_progress(100, "store")
+                TorCollector.set_refresh_status("complete")
             print("Tor data collection complete")
     
     async def collect_onionoo(self) -> int:
@@ -161,6 +191,8 @@ class TorCollector:
                                         await redis.set("tor:refresh:progress", json.dumps({"percent": 10, "phase": "fetch", "message": "Downloading relay data..."}))
                                     except Exception:
                                         pass
+                                else:
+                                    TorCollector.set_refresh_progress(10, "fetch", "Downloading relay data...")
                                 print("Received response, parsing JSON...")
                                 data = await response.json()
                                 # Update progress: parsing phase
@@ -169,6 +201,8 @@ class TorCollector:
                                         await redis.set("tor:refresh:progress", json.dumps({"percent": 20, "phase": "fetch", "message": "Parsing relay data..."}))
                                     except Exception:
                                         pass
+                                else:
+                                    TorCollector.set_refresh_progress(20, "fetch", "Parsing relay data...")
                                 if redis:
                                     try:
                                         etag_hdr = response.headers.get("ETag")
@@ -192,6 +226,8 @@ class TorCollector:
                                         await redis.set("tor:refresh:progress", json.dumps({"percent": 30, "phase": "store", "message": f"Storing {len(relays)} relays in database..."}))
                                     except Exception:
                                         pass
+                                else:
+                                    TorCollector.set_refresh_progress(30, "store", f"Storing {len(relays)} relays in database...")
                                 
                                 print(f"Storing {len(relays)} relays in database...")
                                 async with dbconn.AsyncSessionLocal() as db:
@@ -206,6 +242,9 @@ class TorCollector:
                                                 await redis.set("tor:refresh:progress", json.dumps({"percent": 50, "phase": "error", "message": "Timed out storing relays"}))
                                             except Exception:
                                                 pass
+                                        else:
+                                            TorCollector.set_refresh_status("error")
+                                            TorCollector.set_refresh_progress(50, "error", "Timed out storing relays")
                                         raise
                                     try:
                                         await db.commit()
@@ -462,6 +501,9 @@ class TorCollector:
                             await redis.set("tor:refresh:progress", json.dumps({"percent": percent, "phase": "store"}))
                         except Exception:
                             pass
+                    else:
+                        percent = int(((batch_num + 1) / total_batches) * 100)
+                        TorCollector.set_refresh_progress(percent, "store")
                 except asyncio.TimeoutError:
                     print(f"  ⚠ Batch {batch_num + 1} timed out after 60s, trying individual inserts...")
                     await db.rollback()
