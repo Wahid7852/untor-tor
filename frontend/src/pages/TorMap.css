@@ -92,9 +92,48 @@
   border: 1px solid #e5ebf5;
   border-radius: 12px;
   overflow: hidden;
+  position: relative;
   background: radial-gradient(circle at 18% 24%, #f8fbff, #f5f7fb 45%, #f2f4f8),
               linear-gradient(180deg, #fdfdfd 0%, #f8fafc 100%);
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.7);
+}
+
+.map-container svg {
+  will-change: transform;
+}
+
+.map-loading {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.35);
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.map-loading-card {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid #e5ebf5;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  color: #2c3e50;
+}
+
+.map-loading-message {
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  color: #34495e;
 }
 
 .map-stats {

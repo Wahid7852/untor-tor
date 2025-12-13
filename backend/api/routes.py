@@ -390,6 +390,17 @@ async def get_relays(
     db: AsyncSession = Depends(get_db)
 ):
     """Get Tor relays"""
+    from database.connection import redis_client
+    cache_key = f"tor:relays:list:{skip}:{limit}:{is_exit}:{is_guard}"
+    if redis_client:
+        try:
+            cached = await redis_client.get(cache_key)
+            if cached:
+                import json
+                data = json.loads(cached)
+                return data
+        except Exception:
+            pass
     query = select(Relay)
     
     if is_exit is not None:
@@ -402,7 +413,7 @@ async def get_relays(
     result = await db.execute(query)
     relays = list(result.scalars().all())
     
-    return {
+    response = {
         "relays": [
             {
                 "id": r.id,
@@ -419,6 +430,13 @@ async def get_relays(
         ],
         "total": len(relays)
     }
+    if redis_client:
+        try:
+            import json
+            await redis_client.setex(cache_key, 300, json.dumps(response))
+        except Exception:
+            pass
+    return response
 
 
 @router.get("/relays/map")

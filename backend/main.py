@@ -127,7 +127,7 @@ app.add_middleware(
 
 # Audit middleware
 app.add_middleware(AuditMiddleware)
-app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(GZipMiddleware, minimum_size=256)
 
 # Include routers
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["authentication"])

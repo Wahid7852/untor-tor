@@ -13,21 +13,24 @@ function TorMap() {
   const svgRef = useRef()
   const [selectedType, setSelectedType] = useState('all')
   const [search, setSearch] = useState('')
-  const [maxNodes, setMaxNodes] = useState(300)
+  const [maxNodes, setMaxNodes] = useState(200)
   // Layout knobs (not exposed in UI)
   const [chargeStrength] = useState(-50)
   const [showLabels, setShowLabels] = useState(false)
   const [totalCounts, setTotalCounts] = useState({ total: 0, guard: 0, exit: 0, middle: 0 })
 
   useEffect(() => {
-    fetchRelays()
-  }, [selectedType])
+    const t = setTimeout(() => {
+      fetchRelays()
+    }, 250)
+    return () => clearTimeout(t)
+  }, [selectedType, search, maxNodes])
 
   useEffect(() => {
     if (relays.length > 0) {
       drawMap()
     }
-  }, [relays])
+  }, [relays, showLabels])
 
   const fetchRelays = async () => {
     setLoading(true)
@@ -200,18 +203,22 @@ function TorMap() {
       .call(drag(simulation))
 
     // Add labels (toggle)
-    const label = g.append('g')
-      .selectAll('text')
-      .data(relays)
-      .enter()
-      .append('text')
-      .text(d => d.nickname || d.id.substring(0, 8))
-      .attr('font-size', 10)
-      .attr('dx', 8)
-      .attr('dy', 4)
-      .attr('opacity', showLabels ? 1 : 0)
+    let label = null
+    if (showLabels) {
+      label = g.append('g')
+        .selectAll('text')
+        .data(relays)
+        .enter()
+        .append('text')
+        .text(d => d.nickname || d.id.substring(0, 8))
+        .attr('font-size', 10)
+        .attr('dx', 8)
+        .attr('dy', 4)
+        .attr('opacity', 1)
+    }
 
     // Tooltip
+    d3.select('body').selectAll('div.tooltip').remove()
     const tooltip = d3.select('body').append('div')
       .attr('class', 'tooltip')
       .style('opacity', 0)
@@ -246,9 +253,11 @@ function TorMap() {
         .attr('cx', d => d.x)
         .attr('cy', d => d.y)
 
-      label
-        .attr('x', d => d.x)
-        .attr('y', d => d.y)
+      if (label) {
+        label
+          .attr('x', d => d.x)
+          .attr('y', d => d.y)
+      }
     })
   }
 
@@ -274,17 +283,6 @@ function TorMap() {
       .on('start', dragstarted)
       .on('drag', dragged)
       .on('end', dragended)
-  }
-
-  if (loading) {
-    return (
-      <div className="loading">
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-          <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3 }} />
-          Loading Tor network map...
-        </div>
-      </div>
-    )
   }
 
   return (
@@ -374,6 +372,16 @@ function TorMap() {
 
           <div className="map-container">
             <svg ref={svgRef}></svg>
+            {loading && (
+              <div className="map-loading">
+                <div className="map-loading-card">
+                  <div className="spinner" style={{ width: 22, height: 22, borderWidth: 3 }} />
+                  <div className="map-loading-message">
+                    Loading Tor network map…
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="map-stats">
