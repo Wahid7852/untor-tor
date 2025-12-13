@@ -778,10 +778,29 @@ async def generate_report(
     if not results:
         raise HTTPException(status_code=404, detail="No analysis results found")
     
+    # Build relay metadata for overview enrichment
+    fingerprints = set()
+    for r in results:
+        if r.exit_fingerprint:
+            fingerprints.add(r.exit_fingerprint)
+        if r.guard_fingerprint:
+            fingerprints.add(r.guard_fingerprint)
+        if r.middle_fingerprint:
+            fingerprints.add(r.middle_fingerprint)
+    relay_metadata = {}
+    if fingerprints:
+        relays_res = await db.execute(select(Relay).where(Relay.id.in_(list(fingerprints))))
+        for relay in relays_res.scalars().all():
+            relay_metadata[relay.id] = {
+                "nickname": relay.nickname or "",
+                "ip_address": relay.ip_address or "",
+                "country": relay.country or ""
+            }
+    
     report_id = str(uuid.uuid4())
     report_path = os.path.join(settings.UPLOAD_DIR, f"report_{report_id}.pdf")
     
-    report_generator.generate_report(results, report_path)
+    report_generator.generate_report(results, report_path, include_signature=True, session_name=None, relay_metadata=relay_metadata)
     
     return FileResponse(
         report_path,

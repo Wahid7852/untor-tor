@@ -88,6 +88,21 @@ function AnalysisResults() {
     probability: (g.posterior_probability || 0) * 100
   }))
 
+  const topResult = results.reduce((best, r) => {
+    if (best === null) return r
+    const a = r.path_confidence ?? 0
+    const b = best.path_confidence ?? 0
+    return a > b ? r : best
+  }, null)
+  const topWhy = (() => {
+    if (!topResult || !topResult.path_reasoning) return null
+    const br = topResult.path_reasoning.confidence_breakdown || {}
+    const parts = []
+    if (br.exit_similarity !== undefined) parts.push(`exit match ${(br.exit_similarity * 100).toFixed(2)}%`)
+    if (br.guard_confidence !== undefined) parts.push(`guard estimate ${(br.guard_confidence * 100).toFixed(2)}%`)
+    if (br.device_attribution_confidence !== undefined) parts.push(`device clues ${(br.device_attribution_confidence * 100).toFixed(2)}%`)
+    return parts.join(' • ')
+  })()
   const [sortKey, setSortKey] = useState(null)
   const [sortDir, setSortDir] = useState('asc')
   const sortedResults = [...results].sort((a, b) => {
@@ -111,6 +126,20 @@ function AnalysisResults() {
     <div className="analysis-results">
       <div className="container">
         <h1>Analysis Results</h1>
+        {topResult && (
+          <div className="card" style={{ borderLeft: '4px solid var(--primary)' }}>
+            <h2>Recommended Path</h2>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+              <div><strong>Guard:</strong> {topResult.guard_fingerprint || 'N/A'}</div>
+              <div><strong>Middle:</strong> {topResult.middle_fingerprint || 'N/A'}</div>
+              <div><strong>Exit:</strong> {topResult.exit_fingerprint || 'N/A'}</div>
+            </div>
+            <div style={{ marginTop: 8, color: '#666' }}>
+              <strong>Confidence:</strong> {(topResult.path_confidence * 100).toFixed(4)}% • <strong>Exit Match:</strong> {topResult.exit_match_score !== null ? topResult.exit_match_score.toFixed(4) : 'N/A'}
+            </div>
+            {topWhy && <div style={{ marginTop: 6 }}><strong>Why:</strong> {topWhy}</div>}
+          </div>
+        )}
         <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
           <button
             className="btn"

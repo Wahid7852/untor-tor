@@ -29,7 +29,8 @@ class ReportGenerator:
         results: List[AnalysisResult],
         output_path: str,
         session_name: Optional[str] = None,
-        include_signature: bool = True
+        include_signature: bool = True,
+        relay_metadata: Optional[Dict[str, Dict[str, str]]] = None
     ) -> Dict:
         """Generate PDF report for analysis results with digital signature"""
         doc = SimpleDocTemplate(output_path, pagesize=letter)
@@ -74,7 +75,14 @@ class ReportGenerator:
             story.append(HRFlowable(width="100%", thickness=0.8, color=colors.HexColor('#cccccc')))
             story.append(Spacer(1, 0.08*inch))
             story.append(Paragraph(f"<b>Flow:</b> {flow_id_full} • <b>Time:</b> {timestamp}", self.styles['Readable']))
-            story.append(Paragraph(f"<b>Exit:</b> {exit_full} • <b>Guard:</b> {guard_full} • <b>Middle:</b> {middle_full}", self.styles['Readable']))
+            def fmt_relay(fp):
+                meta = (relay_metadata or {}).get(fp or "", {})
+                meta_str = ""
+                if meta:
+                    parts = [meta.get("nickname") or "", meta.get("ip_address") or "", meta.get("country") or ""]
+                    meta_str = " (" + ", ".join([p for p in parts if p]) + ")"
+                return (fp or "N/A") + meta_str
+            story.append(Paragraph(f"<b>Exit:</b> {fmt_relay(exit_full)} • <b>Guard:</b> {fmt_relay(guard_full)} • <b>Middle:</b> {fmt_relay(middle_full)}", self.styles['Readable']))
             story.append(Paragraph(f"<b>Path Confidence:</b> {path_conf_pct} • <b>Exit Match:</b> {exit_match}", self.styles['Readable']))
 
             bullets = []
@@ -200,8 +208,15 @@ class ReportGenerator:
             except Exception:
                 pass
             because = "; ".join(rationale) if rationale else "combined evidence from timing and routing models"
+            def fmt_relay(fp):
+                meta = (relay_metadata or {}).get(fp or "", {})
+                meta_str = ""
+                if meta:
+                    parts = [meta.get("nickname") or "", meta.get("ip_address") or "", meta.get("country") or ""]
+                    meta_str = " (" + ", ".join([p for p in parts if p]) + ")"
+                return (fp or "N/A") + meta_str
             story.append(Paragraph(
-                f"<b>Flow {result.flow_id}:</b> {guard_full} → {middle_full} → {exit_full} "
+                f"<b>Flow {result.flow_id}:</b> {fmt_relay(guard_full)} → {fmt_relay(middle_full)} → {fmt_relay(exit_full)} "
                 f"({path_conf_pct}). Because {because}.",
                 self.styles['Readable']
             ))
