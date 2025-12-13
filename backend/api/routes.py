@@ -3,6 +3,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete
 from typing import List, Optional
+from pydantic import BaseModel
 import os
 import uuid
 from datetime import datetime
@@ -316,70 +317,6 @@ async def analyze_flow(
     return response
 
 
-@router.post("/analyze-all")
-async def analyze_all_flows(
-    db: AsyncSession = Depends(get_db)
-):
-    """Analyze all Tor-detected flows"""
-    # Get all Tor flows
-    result = await db.execute(
-        select(Flow).where(Flow.is_tor_predicted == True)
-    )
-    flows = list(result.scalars().all())
-    
-    # Try to get PCAP path for side-channel analysis
-    pcap_path = None
-    if flows:
-        # Try to get PCAP path from the first flow (they should all be from same PCAP)
-        from database.pcap_storage import get_pcap_path_by_flow_id
-        pcap_path = get_pcap_path_by_flow_id(flows[0].id)
-        if pcap_path and os.path.exists(pcap_path):
-            # Initialize side-channel analyzer
-            tor_flows_dict = []
-            for f in flows:
-                tor_flows_dict.append({
-                    'id': f.id,
-                    'src_ip': f.src_ip,
-                    'dst_ip': f.dst_ip,
-                    'is_tor_predicted': f.is_tor_predicted,
-                    'start_time': f.start_time.isoformat() if f.start_time else None,
-                    'end_time': f.end_time.isoformat() if f.end_time else None,
-                    'burst_count': f.burst_count or 0,
-                    'burst_duration': f.burst_duration or 0.0,
-                    'iat_mean': f.iat_mean or 0.0,
-                    'iat_std': f.iat_std or 0.0,
-                    'packet_count': f.packet_count or 0
-                })
-            correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict)
-    
-    results = []
-    errors = []
-    for flow in flows:
-        try:
-            analysis_result = await correlation_engine.correlate_flow(
-                flow,
-                pcap_path=pcap_path if pcap_path and os.path.exists(pcap_path) else None,
-                all_flows=flows
-            )
-            if analysis_result:
-                results.append({
-                    "flow_id": flow.id,
-                    "analysis_id": analysis_result.id,
-                    "exit_fingerprint": analysis_result.exit_fingerprint,
-                    "confidence": analysis_result.path_confidence
-                })
-            else:
-                errors.append(f"Flow {flow.id[:8]}...: No exit match found")
-        except Exception as e:
-            error_msg = f"Error analyzing flow {flow.id[:8]}...: {str(e)}"
-            errors.append(error_msg)
-    
-    return {
-        "total_flows": len(flows),
-        "analyzed": len(results),
-        "results": results,
-        "errors": errors[:10] if errors else []
-    }
 
 
 @router.get("/flows")
@@ -887,12 +824,13 @@ async def refresh_tor_data():
         )
 
 
-@router.post("/start-live-capture")
-async def start_live_capture(
-    interface: Optional[str] = None,
-    duration: int = 60,
+class LiveCaptureRequest(BaseModel):
+    interface: Optional[str] = None
+    duration: int = 60
     filter_str: Optional[str] = None
-):
+
+@router.post("/start-live-capture")
+async def start_live_capture(req: LiveCaptureRequest):
     """Start live Tor traffic capture"""
     try:
         live_capture = get_live_capture()
@@ -904,16 +842,16 @@ async def start_live_capture(
             }
         
         output_path = live_capture.start_capture(
-            interface=interface,
-            duration=duration,
-            filter_str=filter_str
+            interface=req.interface,
+            duration=req.duration,
+            filter_str=req.filter_str
         )
         
         return {
             "success": True,
             "message": "Live capture started",
             "output_path": output_path,
-            "duration": duration,
+            "duration": req.duration,
             "status": live_capture.get_status()
         }
     except Exception as e:
@@ -936,6 +874,12 @@ async def stop_live_capture(db: AsyncSession = Depends(get_db)):
         status = live_capture.get_status()
         
         if output_path and os.path.exists(output_path):
+            try:
+                # Store PCAP path for side-channel usage
+                from database.pcap_storage import store_pcap_path
+                store_pcap_path("live_capture_latest", output_path, expires_in_hours=24)
+            except Exception:
+                pass
             # Just return the file location - no automatic processing
             pcap_filename = os.path.basename(output_path)
             pcap_relative_path = f"/uploads/{pcap_filename}"
@@ -1129,6 +1073,7 @@ async def auto_capture_and_analyze(
 async def websocket_endpoint(websocket: WebSocket):
     """WebSocket endpoint for real-time updates"""
     from database.connection import AsyncSessionLocal, get_redis
+    from services.tor_collector import TorCollector
     await websocket.accept()
     
     try:
@@ -1152,6 +1097,15 @@ async def websocket_endpoint(websocket: WebSocket):
                         refresh_progress = await redis.get("tor:refresh:progress")
                     except Exception:
                         pass
+                else:
+                    # Fallback: in-memory refresh state (when Redis is unavailable)
+                    try:
+                        state = TorCollector.get_refresh_state()
+                        refresh_status = state.get("status")
+                        refresh_progress = state.get("progress")
+                    except Exception:
+                        refresh_status = None
+                        refresh_progress = None
                 payload = {
                     "type": "stats",
                     "total_flows": flow_count.scalar(),
@@ -1161,11 +1115,14 @@ async def websocket_endpoint(websocket: WebSocket):
                 if refresh_status:
                     payload["refresh_status"] = refresh_status
                 if refresh_progress:
-                    try:
-                        import json
-                        payload["refresh_progress"] = json.loads(refresh_progress)
-                    except Exception:
-                        payload["refresh_progress"] = {"raw": refresh_progress}
+                    if isinstance(refresh_progress, (str, bytes)):
+                        try:
+                            import json
+                            payload["refresh_progress"] = json.loads(refresh_progress)
+                        except Exception:
+                            payload["refresh_progress"] = {"raw": refresh_progress}
+                    else:
+                        payload["refresh_progress"] = refresh_progress
                 await websocket.send_json(payload)
     
     except WebSocketDisconnect:
