@@ -8,6 +8,8 @@ const API_BASE = '/api/v1'
 
 function FlowViewer() {
   const [flows, setFlows] = useState([])
+  const [flowCount, setFlowCount] = useState(0)
+  const [torCount, setTorCount] = useState(0)
   const [loading, setLoading] = useState(true)
   const [selectedFlow, setSelectedFlow] = useState(null)
   const [analysisResult, setAnalysisResult] = useState(null)
@@ -15,10 +17,14 @@ function FlowViewer() {
     const v = localStorage.getItem('flows_tor_only')
     return v ? v === 'true' : false
   })
+  const [fastMode, setFastMode] = useState(() => {
+    const v = localStorage.getItem('flows_fast_mode')
+    return v ? v === 'true' : false
+  })
   const [page, setPage] = useState(0)
   const [analyzingIds, setAnalyzingIds] = useState(new Set())
   const [analysisBanner, setAnalysisBanner] = useState(null)
-  const pageSize = 20
+  const pageSize = fastMode ? 40 : 20
   const navigate = useNavigate()
   const [sortKey, setSortKey] = useState(null)
   const [sortDir, setSortDir] = useState('asc')
@@ -30,7 +36,7 @@ function FlowViewer() {
     fetchFlows()
     const t = setTimeout(() => setChartsReady(true), 300)
     return () => clearTimeout(t)
-  }, [torOnly, page])
+  }, [torOnly, page, fastMode])
   
   useEffect(() => {
     if (chartsReady && !Recharts) {
@@ -51,7 +57,10 @@ function FlowViewer() {
         validateStatus: s => (s >= 200 && s < 300) || s === 304
       })
       if (response.status !== 304) {
-        setFlows(response.data.flows)
+        const data = response.data || {}
+        setFlows(data.flows || [])
+        setFlowCount(Number(data.count || 0))
+        setTorCount(Number(data.tor_count || 0))
         const etag = response.headers?.etag
         const lastModified = response.headers?.['last-modified']
         if (etag) {
@@ -72,7 +81,7 @@ function FlowViewer() {
     setAnalyzingIds(next)
     setAnalysisBanner({ type: 'info', message: 'Analyzing flow…' })
     try {
-      const response = await axios.post(`${API_BASE}/analyze-flow/${flowId}`)
+      const response = await axios.post(`${API_BASE}/analyze-flow/${flowId}`, null, { params: { fast_mode: fastMode } })
       const data = response.data
       
       if (data.success) {
@@ -164,6 +173,7 @@ function FlowViewer() {
     }
     return sortDir === 'asc' ? String(av).localeCompare(String(bv)) : String(bv).localeCompare(String(av))
   })
+  const totalPages = Math.max(1, Math.ceil(flowCount / pageSize))
   const requestSort = (key) => {
     if (sortKey === key) {
       setSortDir(d => (d === 'asc' ? 'desc' : 'asc'))
@@ -243,6 +253,21 @@ function FlowViewer() {
               />
               Show Tor flows only
             </label>
+            <label style={{ marginLeft: 12 }}>
+              <input
+                type="checkbox"
+                checked={fastMode}
+                onChange={(e) => {
+                  setFastMode(e.target.checked)
+                  setPage(0)
+                  localStorage.setItem('flows_fast_mode', String(e.target.checked))
+                }}
+              />
+              Fast mode
+            </label>
+            <div style={{ marginLeft: 12, color: '#666' }}>
+              Showing {flows.length} of {flowCount} • Tor flows: {torCount}
+            </div>
             <button className="btn btn-primary" onClick={fetchFlows}>
               Refresh
             </button>
@@ -250,14 +275,14 @@ function FlowViewer() {
               className="btn btn-success"
               style={{ marginLeft: 8 }}
               onClick={async () => {
-                const visible = sortedFlows.slice(page * pageSize, page * pageSize + pageSize)
+                const visible = sortedFlows.filter(f => f.is_tor)
                 setAnalysisBanner({ type: 'info', message: `Analyzing ${visible.length} visible flows...` })
                 const ids = visible.map(f => f.id)
                 const next = new Set(analyzingIds)
                 ids.forEach(id => next.add(id))
                 setAnalyzingIds(next)
                 try {
-                  const response = await axios.post(`${API_BASE}/analyze-flows-async`, { flow_ids: ids, defer_persist: true, skip_side_channel: true, concurrency: Math.min(12, (navigator.hardwareConcurrency || 8) * 2) })
+                  const response = await axios.post(`${API_BASE}/analyze-flows-async`, { flow_ids: ids, defer_persist: true, skip_side_channel: true, fast_mode: fastMode, concurrency: Math.min(12, (navigator.hardwareConcurrency || 8) * 2) })
                   const jobId = response.data?.job_id
                   if (!jobId) throw new Error('No job id')
                   let lastDone = 0
@@ -273,6 +298,9 @@ function FlowViewer() {
                       if (st.status === 'complete' || done >= total) {
                         setAnalysisBanner({ type: 'success', message: `Analyzed ${done}/${total} • ${failed} failed. Refreshing...` })
                         await fetchFlows()
+                        if (fastMode) {
+                          navigate('/results')
+                        }
                         setTimeout(() => setAnalysisBanner(null), 2500)
                         return true
                       }
@@ -291,7 +319,7 @@ function FlowViewer() {
                 } catch (e) {
                   if (e?.response?.status === 404) {
                     try {
-                      await Promise.all(ids.map(id => axios.post(`${API_BASE}/analyze-flow/${id}`, null, { params: { defer_persist: true, skip_side_channel: true } })))
+                      await Promise.all(ids.map(id => axios.post(`${API_BASE}/analyze-flow/${id}`, null, { params: { defer_persist: true, skip_side_channel: true, fast_mode: fastMode } })))
                       setAnalysisBanner({ type: 'success', message: `Analyzed ${ids.length} flows via fallback. Refreshing...` })
                       await fetchFlows()
                       setTimeout(() => setAnalysisBanner(null), 3000)
@@ -337,7 +365,7 @@ function FlowViewer() {
         </div>
 
         <div className="card">
-          <h2>Flows ({flows.length})</h2>
+          <h2>Flows ({flowCount})</h2>
           <table className="table sticky">
             <thead>
               <tr>
@@ -353,7 +381,7 @@ function FlowViewer() {
               </tr>
             </thead>
             <tbody>
-              {sortedFlows.slice(page * pageSize, page * pageSize + pageSize).map(flow => (
+              {sortedFlows.map(flow => (
                 <tr
                   key={flow.id}
                   className={selectedFlow?.id === flow.id ? 'selected' : ''}
@@ -413,10 +441,10 @@ function FlowViewer() {
             >
               Previous
             </button>
-            <span>Page {page + 1}</span>
+            <span>Page {page + 1} of {totalPages}</span>
             <button
               className="btn"
-              disabled={(page + 1) * pageSize >= sortedFlows.length}
+              disabled={(page + 1) >= totalPages}
               onClick={() => setPage(p => p + 1)}
             >
               Next
