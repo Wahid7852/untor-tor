@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import axios from 'axios'
 import { useNavigate } from 'react-router-dom'
 import './FlowViewer.css'
@@ -24,6 +24,7 @@ function FlowViewer() {
   const [sortDir, setSortDir] = useState('asc')
   const [chartsReady, setChartsReady] = useState(false)
   const [Recharts, setRecharts] = useState(null)
+  const etagRef = useRef(new Map())
 
   useEffect(() => {
     fetchFlows()
@@ -40,10 +41,23 @@ function FlowViewer() {
   const fetchFlows = async () => {
     setLoading(true)
     try {
-      const response = await axios.get(
-        `${API_BASE}/flows?skip=${page * pageSize}&limit=${pageSize}&tor_only=${torOnly}`
-      )
-      setFlows(response.data.flows)
+      const params = { skip: page * pageSize, limit: pageSize, tor_only: torOnly }
+      const key = `flows:${params.skip}:${params.limit}:${params.tor_only}`
+      const et = etagRef.current.get(key)
+      const headers = et ? { 'Cache-Control': 'no-cache', 'If-None-Match': et.etag, 'If-Modified-Since': et.lastModified || '' } : { 'Cache-Control': 'no-cache' }
+      const response = await axios.get(`${API_BASE}/flows`, {
+        params,
+        headers,
+        validateStatus: s => (s >= 200 && s < 300) || s === 304
+      })
+      if (response.status !== 304) {
+        setFlows(response.data.flows)
+        const etag = response.headers?.etag
+        const lastModified = response.headers?.['last-modified']
+        if (etag) {
+          etagRef.current.set(key, { etag, lastModified })
+        }
+      }
     } catch (error) {
       console.error('Error fetching flows:', error)
     } finally {
@@ -85,11 +99,25 @@ function FlowViewer() {
 
   const fetchAnalysisResult = async (flowId) => {
     try {
-      const response = await axios.get(`${API_BASE}/analysis-results?flow_id=${flowId}`)
-      if (response.data.results && response.data.results.length > 0) {
-        setAnalysisResult(response.data.results[0])
-      } else {
-        setAnalysisResult(null)
+      const key = `analysis:${flowId}`
+      const et = etagRef.current.get(key)
+      const headers = et ? { 'Cache-Control': 'no-cache', 'If-None-Match': et.etag, 'If-Modified-Since': et.lastModified || '' } : { 'Cache-Control': 'no-cache' }
+      const response = await axios.get(`${API_BASE}/analysis-results`, {
+        params: { flow_id: flowId },
+        headers,
+        validateStatus: s => (s >= 200 && s < 300) || s === 304
+      })
+      if (response.status !== 304) {
+        if (response.data.results && response.data.results.length > 0) {
+          setAnalysisResult(response.data.results[0])
+        } else {
+          setAnalysisResult(null)
+        }
+        const etag = response.headers?.etag
+        const lastModified = response.headers?.['last-modified']
+        if (etag) {
+          etagRef.current.set(key, { etag, lastModified })
+        }
       }
     } catch (error) {
       console.error('Error fetching analysis result:', error)
@@ -224,14 +252,37 @@ function FlowViewer() {
               onClick={async () => {
                 const visible = sortedFlows.slice(page * pageSize, page * pageSize + pageSize)
                 setAnalysisBanner({ type: 'info', message: `Analyzing ${visible.length} visible flows...` })
+                const ids = visible.map(f => f.id)
+                const next = new Set(analyzingIds)
+                ids.forEach(id => next.add(id))
+                setAnalyzingIds(next)
                 try {
-                  await Promise.all(visible.map(f => axios.post(`${API_BASE}/analyze-flow/${f.id}`)))
-                  setAnalysisBanner({ type: 'success', message: `Analyzed ${visible.length} flows. Refreshing...` })
+                  const response = await axios.post(`${API_BASE}/analyze-flows`, { flow_ids: ids, defer_persist: true, skip_side_channel: true, concurrency: Math.min(12, (navigator.hardwareConcurrency || 8) * 2) })
+                  const results = Array.isArray(response.data?.results) ? response.data.results : []
+                  const successCount = results.filter(r => r && r.success).length
+                  const failCount = results.length - successCount
+                  setAnalysisBanner({ type: 'success', message: `Analyzed ${successCount}/${results.length || visible.length} flows • ${failCount} failed. Refreshing...` })
                   await fetchFlows()
                   setTimeout(() => setAnalysisBanner(null), 3000)
                 } catch (e) {
-                  setAnalysisBanner({ type: 'error', message: 'Error analyzing some flows' })
-                  setTimeout(() => setAnalysisBanner(null), 4000)
+                  if (e?.response?.status === 404) {
+                    try {
+                      await Promise.all(ids.map(id => axios.post(`${API_BASE}/analyze-flow/${id}`, null, { params: { defer_persist: true, skip_side_channel: true } })))
+                      setAnalysisBanner({ type: 'success', message: `Analyzed ${ids.length} flows via fallback. Refreshing...` })
+                      await fetchFlows()
+                      setTimeout(() => setAnalysisBanner(null), 3000)
+                    } catch (err) {
+                      setAnalysisBanner({ type: 'error', message: 'Error analyzing some flows' })
+                      setTimeout(() => setAnalysisBanner(null), 4000)
+                    }
+                  } else {
+                    setAnalysisBanner({ type: 'error', message: 'Error analyzing some flows' })
+                    setTimeout(() => setAnalysisBanner(null), 4000)
+                  }
+                } finally {
+                  const cleared = new Set(analyzingIds)
+                  ids.forEach(id => cleared.delete(id))
+                  setAnalyzingIds(cleared)
                 }
               }}
             >
@@ -246,7 +297,7 @@ function FlowViewer() {
                 <Recharts.LineChart data={timelineData}>
                   <Recharts.CartesianGrid strokeDasharray="3 3" />
                   <Recharts.XAxis dataKey="time" />
-                  <Recharts.YAxis />
+                  <Recharts.YAxis allowDecimals={false} />
                   <Recharts.Tooltip />
                   <Recharts.Legend />
                   <Recharts.Line type="monotone" dataKey="flows" stroke="#3498db" name="All Flows" />
@@ -405,9 +456,26 @@ function FlowViewer() {
                       <div><strong>Guard confidence:</strong> {((analysisResult.path_reasoning.confidence_breakdown.guard_confidence || 0) * 100).toFixed(4)}%</div>
                       <div><strong>Device attribution:</strong> {analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== null && analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence !== undefined ? ((analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100).toFixed(4) + '%' : 'N/A'}</div>
                     </div>
-                    {Array.isArray(analysisResult.path_reasoning.low_confidence_reasons) && analysisResult.path_reasoning.low_confidence_reasons.length > 0 && (analysisResult.path_confidence || 0) < 0.5 && (
+                    {chartsReady && Recharts ? (
+                      <div style={{ marginTop: 12 }}>
+                        <Recharts.ResponsiveContainer width="100%" height={220}>
+                          <Recharts.BarChart data={[
+                            { name: 'Exit', value: (analysisResult.path_reasoning.confidence_breakdown.exit_similarity || 0) * 100 },
+                            { name: 'Guard', value: (analysisResult.path_reasoning.confidence_breakdown.guard_confidence || 0) * 100 },
+                            { name: 'Device', value: (analysisResult.path_reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100 }
+                          ]}>
+                            <Recharts.CartesianGrid strokeDasharray="3 3" />
+                            <Recharts.XAxis dataKey="name" />
+                            <Recharts.YAxis tickFormatter={(v) => `${Number(v).toFixed(2)}%`} />
+                            <Recharts.Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
+                            <Recharts.Bar dataKey="value" fill="#6c5ce7" name="Contribution %" />
+                          </Recharts.BarChart>
+                        </Recharts.ResponsiveContainer>
+                      </div>
+                    ) : null}
+                    {Array.isArray(analysisResult.path_reasoning.low_confidence_reasons) && analysisResult.path_reasoning.low_confidence_reasons.length > 0 && (
                       <div style={{ marginTop: 10 }}>
-                        <strong>Why Confidence Is Low:</strong>
+                        <strong>Confidence Breakdown Reasons:</strong>
                         <ul style={{ marginTop: 6 }}>
                           {analysisResult.path_reasoning.low_confidence_reasons.map((r, idx) => <li key={idx}>{r}</li>)}
                         </ul>
