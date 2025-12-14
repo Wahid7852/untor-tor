@@ -413,6 +413,7 @@ class AnalyzeAsyncRequest(BaseModel):
     defer_persist: bool = True
     skip_side_channel: bool = True
     concurrency: Optional[int] = None
+    fast_mode: bool = False
 
 @router.post("/analyze-flows-async")
 async def analyze_flows_async(
@@ -425,7 +426,7 @@ async def analyze_flows_async(
     import uuid as _uuid
     job_id = str(_uuid.uuid4())
     redis = await get_redis()
-    initial = {"status": "running", "total": len(ids), "done": 0, "failed": 0, "job_id": job_id}
+    initial = {"status": "running", "total": len(ids), "done": 0, "failed": 0, "job_id": job_id, "errors": []}
     if redis:
         try:
             import json
@@ -440,9 +441,27 @@ async def analyze_flows_async(
         from database.connection import AsyncSessionLocal
         async with AsyncSessionLocal() as pdb:
             flows_result = await pdb.execute(select(Flow).where(Flow.id.in_(ids)))
-            flows = list(flows_result.scalars().all())
-            all_tor_flows_result = await pdb.execute(select(Flow).where(Flow.is_tor_predicted == True))
-            all_tor_flows = list(all_tor_flows_result.scalars().all())
+            flows_all = list(flows_result.scalars().all())
+            flows = [f for f in flows_all if f.is_tor_predicted]
+            # Adjust total to Tor-only to avoid counting non-Tor as failed
+            initial["total"] = len(flows)
+            def _add_error(info):
+                try:
+                    errs = initial.get("errors") or []
+                    if len(errs) < 12:
+                        errs.append(info)
+                        initial["errors"] = errs
+                except Exception:
+                    pass
+            if redis:
+                try:
+                    import json
+                    await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
+                except Exception:
+                    pass
+            else:
+                _system_state["_analysis_jobs"][job_id] = initial
+            all_tor_flows = []
             pcap_paths = {}
             for f in flows:
                 try:
@@ -455,70 +474,95 @@ async def analyze_flows_async(
                 try:
                     import os as _os
                     cpu = _os.cpu_count() or 4
-                    max_workers = max(4, min(12, cpu * 2))
+                    max_workers = max(4, min((16 if req.fast_mode else 12), cpu * (3 if req.fast_mode else 2)))
                 except Exception:
-                    max_workers = 6
+                    max_workers = 8 if req.fast_mode else 6
             sem = aio.Semaphore(max_workers)
             async def analyze_one(f: Flow):
                 nonlocal initial
+                nonlocal all_tor_flows
                 try:
-                    if not f.is_tor_predicted:
-                        initial["failed"] += 1
-                        return
-                    pcap_path = pcap_paths.get(f.id)
-                    if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+                    async with AsyncSessionLocal() as sdb:
+                        pf_res = await sdb.execute(select(Flow).where(Flow.id == f.id))
+                        pf = pf_res.scalar_one_or_none()
+                        if not pf or not pf.is_tor_predicted:
+                            initial["failed"] += 1
+                            _add_error({"flow_id": f.id, "stage": "precheck", "error": "not_tor"})
+                            return
+                        pcap_path = pcap_paths.get(f.id)
+                        if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+                            try:
+                                if not all_tor_flows:
+                                    atf_res = await sdb.execute(select(Flow).where(Flow.is_tor_predicted == True))
+                                    all_tor_flows = list(atf_res.scalars().all())
+                                tor_flows_dict_global = [{
+                                    'id': tf.id,
+                                    'src_ip': tf.src_ip,
+                                    'dst_ip': tf.dst_ip,
+                                    'is_tor_predicted': tf.is_tor_predicted,
+                                    'start_time': tf.start_time.isoformat() if tf.start_time else None,
+                                    'end_time': tf.end_time.isoformat() if tf.end_time else None,
+                                    'burst_count': tf.burst_count or 0,
+                                    'burst_duration': tf.burst_duration or 0.0,
+                                    'iat_mean': tf.iat_mean or 0.0,
+                                    'iat_std': tf.iat_std or 0.0,
+                                    'packet_count': tf.packet_count or 0
+                                } for tf in all_tor_flows]
+                                correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
+                            except Exception:
+                                pass
+                        ar = await correlation_engine.correlate_flow(
+                            pf,
+                            pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
+                            all_flows=all_tor_flows,
+                            db=sdb,
+                            fast_mode=req.fast_mode
+                        )
+                        if not ar:
+                            initial["failed"] += 1
+                            _add_error({"flow_id": f.id, "stage": "correlate", "error": "no_result"})
+                            return
                         try:
-                            tor_flows_dict_global = [{
-                                'id': tf.id,
-                                'src_ip': tf.src_ip,
-                                'dst_ip': tf.dst_ip,
-                                'is_tor_predicted': tf.is_tor_predicted,
-                                'start_time': tf.start_time.isoformat() if tf.start_time else None,
-                                'end_time': tf.end_time.isoformat() if tf.end_time else None,
-                                'burst_count': tf.burst_count or 0,
-                                'burst_duration': tf.burst_duration or 0.0,
-                                'iat_mean': tf.iat_mean or 0.0,
-                                'iat_std': tf.iat_std or 0.0,
-                                'packet_count': tf.packet_count or 0
-                            } for tf in all_tor_flows]
-                            correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
+                            er = await sdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
+                            exit_relay = er.scalar_one_or_none()
                         except Exception:
-                            pass
-                    ar = await correlation_engine.correlate_flow(
-                        f,
-                        pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
-                        all_flows=all_tor_flows,
-                        db=pdb
-                    )
-                    if not ar:
-                        initial["failed"] += 1
-                        return
-                    try:
-                        er = await pdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
-                        exit_relay = er.scalar_one_or_none()
-                    except Exception:
-                        exit_relay = None
-                    if req.defer_persist and exit_relay:
+                            exit_relay = None
+                        if req.defer_persist and exit_relay:
+                            try:
+                                await guard_estimator.update_guard_estimate(pf, exit_relay, ar.exit_match_score or 0.5, sdb)
+                            except Exception:
+                                pass
                         try:
-                            await guard_estimator.update_guard_estimate(f, exit_relay, ar.exit_match_score or 0.5, pdb)
+                            await sdb.commit()
                         except Exception:
-                            pass
+                            try:
+                                await sdb.rollback()
+                            except Exception:
+                                pass
                     initial["done"] += 1
-                except Exception:
+                except Exception as e:
                     initial["failed"] += 1
+                    try:
+                        print("analysis_error", f.id, str(e))
+                    except Exception:
+                        pass
+                    _add_error({"flow_id": f.id, "stage": "exception", "error": str(e)[:200]})
                 finally:
                     try:
-                        if redis:
-                            import json
-                            await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
-                        else:
-                            _system_state["_analysis_jobs"][job_id] = initial
+                        total_processed = (initial.get("done", 0) + initial.get("failed", 0))
+                        if (total_processed % 3) == 0 or initial.get("status") == "complete":
+                            if redis:
+                                import json
+                                await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
+                            else:
+                                _system_state["_analysis_jobs"][job_id] = initial
                     except Exception:
                         pass
             async def wrapped(f):
                 async with sem:
                     return await analyze_one(f)
-            await aio.gather(*[wrapped(f) for f in flows], return_exceptions=False)
+            if flows:
+                await aio.gather(*[wrapped(f) for f in flows], return_exceptions=False)
             try:
                 await pdb.commit()
             except Exception:
@@ -616,7 +660,8 @@ async def analyze_flow(
     flow_id: str,
     db: AsyncSession = Depends(get_db),
     defer_persist: bool = True,
-    skip_side_channel: bool = False
+    skip_side_channel: bool = False,
+    fast_mode: bool = False
 ):
     """Analyze a single flow and correlate with Tor network"""
     result = await db.execute(select(Flow).where(Flow.id == flow_id))
@@ -659,7 +704,8 @@ async def analyze_flow(
             flow, 
             pcap_path=(pcap_path if (not skip_side_channel and pcap_path and os.path.exists(pcap_path)) else None),
             all_flows=all_tor_flows,
-            db=db
+            db=db,
+            fast_mode=fast_mode
         )
     except Exception as e:
         return {"message": f"Analysis failed: {str(e)}", "flow_id": flow_id, "success": False}
@@ -749,6 +795,7 @@ class AnalyzeBatchRequest(BaseModel):
     defer_persist: bool = True
     skip_side_channel: bool = True
     concurrency: Optional[int] = None
+    fast_mode: bool = False
 
 @router.post("/analyze-flows")
 async def analyze_flows(
@@ -759,9 +806,10 @@ async def analyze_flows(
     if not ids:
         return {"success": False, "message": "No flow IDs provided", "results": []}
     flows_result = await db.execute(select(Flow).where(Flow.id.in_(ids)))
-    flows = list(flows_result.scalars().all())
+    flows_all = list(flows_result.scalars().all())
+    flows = [f for f in flows_all if f.is_tor_predicted]
     if not flows:
-        return {"success": False, "message": "No matching flows found", "results": []}
+        return {"success": False, "message": "No matching Tor flows found", "results": []}
     all_tor_flows_result = await db.execute(select(Flow).where(Flow.is_tor_predicted == True))
     all_tor_flows = list(all_tor_flows_result.scalars().all())
     tor_flows_dict_global = [{
@@ -784,77 +832,61 @@ async def analyze_flows(
         except Exception:
             pcap_paths[f.id] = None
     async def analyze_one(f: Flow):
-        if not f.is_tor_predicted:
-            return {"flow_id": f.id, "success": False, "message": "Not Tor"}
-        pcap_path = pcap_paths.get(f.id)
-        if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+        async with AsyncSessionLocal() as sdb:
+            fres = await sdb.execute(select(Flow).where(Flow.id == f.id))
+            pf = fres.scalar_one_or_none()
+            if not pf or not pf.is_tor_predicted:
+                return {"flow_id": f.id, "success": False, "message": "Not Tor"}
+            pcap_path = pcap_paths.get(f.id)
+            if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+                try:
+                    correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
+                except Exception:
+                    pass
             try:
-                correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
-            except Exception:
-                pass
-        try:
-            ar = await correlation_engine.correlate_flow(
-                f,
-                pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
-                all_flows=all_tor_flows,
-                db=db
-            )
-        except Exception as e:
-            return {"flow_id": f.id, "success": False, "message": str(e)}
-        if not ar:
-            return {"flow_id": f.id, "success": False, "message": "No exit match"}
-        try:
-            er = await db.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
-            exit_relay = er.scalar_one_or_none()
-        except Exception:
-            exit_relay = None
-        if req.defer_persist and exit_relay:
-            try:
-                import asyncio
-                async def _persist():
-                    from database.connection import AsyncSessionLocal
-                    async with AsyncSessionLocal() as pdb:
-                        try:
-                            fres = await pdb.execute(select(Flow).where(Flow.id == f.id))
-                            pflow = fres.scalar_one_or_none()
-                            er = await pdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
-                            pexit = er.scalar_one_or_none()
-                            if pflow and pexit:
-                                await guard_estimator.update_guard_estimate(
-                                    pflow,
-                                    pexit,
-                                    ar.exit_match_score or 0.5,
-                                    pdb
-                                )
-                            await pdb.commit()
-                        except Exception:
-                            try:
-                                await pdb.rollback()
-                            except Exception:
-                                pass
-                asyncio.create_task(_persist())
-            except Exception:
-                pass
-        elif exit_relay:
-            try:
-                await guard_estimator.update_guard_estimate(
-                    f,
-                    exit_relay,
-                    ar.exit_match_score or 0.5,
-                    db
+                ar = await correlation_engine.correlate_flow(
+                    pf,
+                    pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
+                    all_flows=all_tor_flows,
+                    db=sdb,
+                    fast_mode=req.fast_mode
                 )
+            except Exception as e:
+                return {"flow_id": f.id, "success": False, "message": str(e)}
+            if not ar:
+                return {"flow_id": f.id, "success": False, "message": "No exit match"}
+            try:
+                er = await sdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
+                exit_relay = er.scalar_one_or_none()
             except Exception:
-                pass
-        return {
-            "flow_id": f.id,
-            "success": True,
-            "analysis_id": ar.id,
-            "exit_fingerprint": ar.exit_fingerprint,
-            "guard_fingerprint": ar.guard_fingerprint,
-            "middle_fingerprint": ar.middle_fingerprint,
-            "confidence": ar.path_confidence,
-            "exit_match_score": ar.exit_match_score
-        }
+                exit_relay = None
+            if req.defer_persist and exit_relay:
+                try:
+                    await guard_estimator.update_guard_estimate(
+                        pf,
+                        exit_relay,
+                        ar.exit_match_score or 0.5,
+                        sdb
+                    )
+                except Exception:
+                    pass
+            try:
+                await sdb.commit()
+            except Exception:
+                try:
+                    await sdb.rollback()
+                except Exception:
+                    pass
+            return {
+                "flow_id": f.id,
+                "success": True,
+                "analysis_id": ar.id,
+                "exit_fingerprint": ar.exit_fingerprint,
+                "guard_fingerprint": ar.guard_fingerprint,
+                "middle_fingerprint": ar.middle_fingerprint,
+                "confidence": ar.path_confidence,
+                "exit_match_score": ar.exit_match_score
+            }
     import asyncio as aio
     max_workers = req.concurrency if isinstance(req.concurrency, int) and req.concurrency > 0 else None
     if max_workers is None:
@@ -1033,8 +1065,26 @@ async def get_relays(
     
     query = query.offset(skip).limit(limit)
     
-    result = await db.execute(query)
-    relays = list(result.scalars().all())
+    try:
+        result = await db.execute(query)
+        relays = list(result.scalars().all())
+    except Exception as e:
+        # Graceful fallback if DB connection fails: return empty set with a helpful message
+        response = {
+            "relays": [],
+            "total": 0,
+            "message": "Relays unavailable (database connection). Try Dashboard → Refresh Tor Data, then retry."
+        }
+        import json, hashlib
+        payload = json.dumps(response).encode("utf-8")
+        etag = hashlib.md5(payload).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        resp = JSONResponse(content=response)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = f"public, max-age={settings.RELAY_CACHE_TTL}, stale-while-revalidate={max(120, settings.RELAY_CACHE_TTL // 3)}"
+        return resp
     
     response = {
         "relays": [
