@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import axios from 'axios'
 import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
@@ -9,6 +9,7 @@ const API_BASE = '/api/v1'
 function AnalysisResults() {
   const [results, setResults] = useState([])
   const [guards, setGuards] = useState([])
+  const [exits, setExits] = useState([])
   const [loading, setLoading] = useState(true)
   const [selectedResult, setSelectedResult] = useState(null)
   const [pathLoading, setPathLoading] = useState(false)
@@ -20,6 +21,7 @@ function AnalysisResults() {
   const flowQuery = params.get('flow_id')
   const [Recharts, setRecharts] = useState(null)
   const [chartsReady, setChartsReady] = useState(false)
+  const etagRef = useRef(new Map())
   const copyToClipboard = async (text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -41,14 +43,79 @@ function AnalysisResults() {
   const fetchData = async () => {
     setLoading(true)
     try {
-      const [resultsRes, guardsRes] = await Promise.all([
-        axios.get(flowQuery ? `${API_BASE}/analysis-results?flow_id=${flowQuery}` : `${API_BASE}/analysis-results?limit=100`),
-        axios.get(`${API_BASE}/guard-estimates?limit=10`)
+      const resKey = flowQuery ? `analysis:list:${flowQuery}` : `analysis:list:limit:100`
+      const resEt = etagRef.current.get(resKey)
+      const resultsRes = await Promise.all([
+        axios.get(`${API_BASE}/analysis-results`, {
+          params: flowQuery ? { flow_id: flowQuery } : { limit: 100 },
+          headers: resEt ? { 'Cache-Control': 'no-cache', 'If-None-Match': resEt.etag, 'If-Modified-Since': resEt.lastModified || '' } : { 'Cache-Control': 'no-cache' },
+          validateStatus: s => (s >= 200 && s < 300) || s === 304
+        })
       ])
-      setResults(resultsRes.data.results)
-      setGuards(guardsRes.data.guards)
-      if (flowQuery && resultsRes.data.results && resultsRes.data.results.length > 0) {
+      const rr = resultsRes[0]
+      if (rr.status !== 304) {
+        setResults(rr.data.results)
+        const etag = rr.headers?.etag
+        const lastModified = rr.headers?.['last-modified']
+        if (etag) {
+          etagRef.current.set(resKey, { etag, lastModified })
+        }
+      }
+      let topResult = null
+      if (flowQuery && rr.status !== 304 && rr.data.results && rr.data.results.length > 0) {
+        topResult = rr.data.results[0]
         await viewPath(flowQuery)
+      }
+      const guardsKey = `guards:list:10`
+      const exitsKey = `exits:list:10`
+      const guardsEt = etagRef.current.get(guardsKey)
+      const exitsEt = etagRef.current.get(exitsKey)
+      const hasExit = !!topResult?.exit_fingerprint
+      const hasGuard = !!topResult?.guard_fingerprint
+      const exitStrong = hasExit && (((topResult?.exit_match_score ?? 0) >= 0.75) || ((topResult?.path_confidence ?? 0) >= 0.85))
+      const guardStrong = hasGuard && ((topResult?.guard_confidence ?? 0) >= 0.5)
+      const needGuards = exitStrong || (!exitStrong && !guardStrong)
+      const needExits = guardStrong || (!exitStrong && !guardStrong)
+      const requests = []
+      if (needGuards) {
+        requests.push(
+          axios.get(`${API_BASE}/guard-estimates`, {
+            params: { limit: 10 },
+            headers: guardsEt ? { 'Cache-Control': 'no-cache', 'If-None-Match': guardsEt.etag, 'If-Modified-Since': guardsEt.lastModified || '' } : { 'Cache-Control': 'no-cache' },
+            validateStatus: s => (s >= 200 && s < 300) || s === 304
+          }).then(res => ({ tag: 'guards', res }))
+        )
+      }
+      if (needExits) {
+        requests.push(
+          axios.get(`${API_BASE}/exit-estimates`, {
+            params: { limit: 10 },
+            headers: exitsEt ? { 'Cache-Control': 'no-cache', 'If-None-Match': exitsEt.etag, 'If-Modified-Since': exitsEt.lastModified || '' } : { 'Cache-Control': 'no-cache' },
+            validateStatus: s => (s >= 200 && s < 300) || s === 304
+          }).then(res => ({ tag: 'exits', res }))
+        )
+      }
+      const responses = await Promise.all(requests)
+      for (const { tag, res } of responses) {
+        if (tag === 'guards') {
+          if (res.status !== 304) {
+            setGuards(res.data.guards)
+            const etag = res.headers?.etag
+            const lastModified = res.headers?.['last-modified']
+            if (etag) {
+              etagRef.current.set(guardsKey, { etag, lastModified })
+            }
+          }
+        } else if (tag === 'exits') {
+          if (res.status !== 304) {
+            setExits(res.data.exits)
+            const etag = res.headers?.etag
+            const lastModified = res.headers?.['last-modified']
+            if (etag) {
+              etagRef.current.set(exitsKey, { etag, lastModified })
+            }
+          }
+        }
       }
     } catch (error) {
       console.error('Error fetching data:', error)
@@ -62,10 +129,21 @@ function AnalysisResults() {
       setPathLoading(true)
       setSelectedResult(null)
       setPathError(null)
-      const response = await axios.get(`${API_BASE}/reconstruct-path/${flowId}?t=${Date.now()}`)
+      const key = `path:${flowId}`
+      const et = etagRef.current.get(key)
+      const headers = et ? { 'Cache-Control': 'no-cache', 'If-None-Match': et.etag, 'If-Modified-Since': et.lastModified || '' } : { 'Cache-Control': 'no-cache' }
+      const response = await axios.get(`${API_BASE}/reconstruct-path/${flowId}`, {
+        headers,
+        validateStatus: s => (s >= 200 && s < 300) || s === 304
+      })
       const data = response.data
       if (data && data.path) {
         setSelectedResult(data)
+        const etag = response.headers?.etag
+        const lastModified = response.headers?.['last-modified']
+        if (etag) {
+          etagRef.current.set(key, { etag, lastModified })
+        }
       } else {
         setPathError('Path not available for this flow')
       }
@@ -96,7 +174,7 @@ function AnalysisResults() {
     )
   }
 
-  const confidenceData = results.map(r => ({
+  const confidenceData = results.slice().reverse().map(r => ({
     flow: r.flow_id.substring(0, 8),
     confidence: (r.path_confidence || 0) * 100,
     guard_confidence: (r.guard_confidence || 0) * 100
@@ -105,6 +183,10 @@ function AnalysisResults() {
   const guardProbData = guards.map(g => ({
     name: g.nickname || g.fingerprint.substring(0, 8),
     probability: (g.posterior_probability || 0) * 100
+  }))
+  const exitScoreData = exits.map(e => ({
+    name: e.nickname || e.fingerprint.substring(0, 8),
+    probability: (e.score || 0) * 100
   }))
   const avgConfidence = confidenceData.length
     ? confidenceData.reduce((sum, d) => sum + (isNaN(d.confidence) ? 0 : d.confidence), 0) / confidenceData.length
@@ -228,7 +310,7 @@ function AnalysisResults() {
             Confidence reflects how strongly we believe the reconstructed path matches the observed flow.
           </div>
           {chartsReady && Recharts ? (
-          <Recharts.ResponsiveContainer width="100%" height={300}>
+          <Recharts.ResponsiveContainer width="100%" height={340}>
             <Recharts.LineChart data={confidenceData}>
               <defs>
                 <linearGradient id="confGradient" x1="0" y1="0" x2="1" y2="0">
@@ -239,17 +321,29 @@ function AnalysisResults() {
                   <stop offset="0%" stopColor="#e74c3c" />
                   <stop offset="100%" stopColor="#f39c12" />
                 </linearGradient>
+                <linearGradient id="areaConf" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#3498db" stopOpacity={0.2}/>
+                  <stop offset="95%" stopColor="#3498db" stopOpacity={0}/>
+                </linearGradient>
+                <linearGradient id="areaGuard" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="5%" stopColor="#e74c3c" stopOpacity={0.16}/>
+                  <stop offset="95%" stopColor="#e74c3c" stopOpacity={0}/>
+                </linearGradient>
               </defs>
               <Recharts.CartesianGrid strokeDasharray="4 4" stroke="#eee" />
               <Recharts.XAxis dataKey="flow" tick={{ fill: '#666' }} />
-              <Recharts.YAxis tick={{ fill: '#666' }} tickFormatter={(v) => `${v.toFixed(2)}%`} />
+              <Recharts.YAxis tick={{ fill: '#666' }} tickFormatter={(v) => `${v.toFixed(2)}%`} domain={[0, 100]} />
               <Recharts.Tooltip
                 formatter={(value, name) => [`${Number(value).toFixed(2)}%`, name]}
-                contentStyle={{ background: '#fff', border: '1px solid #ddd', borderRadius: 6 }}
+                contentStyle={{ background: '#fff', border: '1px solid #ddd', borderRadius: 8, boxShadow: '0 6px 18px rgba(0,0,0,0.08)' }}
                 labelStyle={{ color: '#333' }}
               />
               <Recharts.Legend verticalAlign="top" height={36} />
               <Recharts.ReferenceLine y={avgConfidence} stroke="#999" strokeDasharray="3 3" label={{ value: `Avg ${(avgConfidence).toFixed(2)}%`, position: 'right', fill: '#666' }} />
+              <Recharts.ReferenceLine y={75} stroke="#95a5a6" strokeDasharray="4 4" label={{ value: '75%', position: 'right', fill: '#95a5a6' }} />
+              <Recharts.ReferenceLine y={85} stroke="#7f8c8d" strokeDasharray="4 4" label={{ value: '85%', position: 'right', fill: '#7f8c8d' }} />
+              <Recharts.Area type="monotone" dataKey="confidence" stroke="none" fill="url(#areaConf)" />
+              <Recharts.Area type="monotone" dataKey="guard_confidence" stroke="none" fill="url(#areaGuard)" />
               <Recharts.Line
                 type="monotone"
                 dataKey="confidence"
@@ -268,6 +362,7 @@ function AnalysisResults() {
                 activeDot={{ r: 6 }}
                 name="Guard Confidence %"
               />
+              <Recharts.Brush dataKey="flow" height={24} travellerWidth={12} />
             </Recharts.LineChart>
           </Recharts.ResponsiveContainer>
           ) : (
@@ -423,9 +518,26 @@ function AnalysisResults() {
                     </div>
                   )}
                 </div>
-                {Array.isArray(selectedResult.reasoning.low_confidence_reasons) && selectedResult.reasoning.low_confidence_reasons.length > 0 && selectedResult.confidence < 0.5 && (
+                {chartsReady && Recharts ? (
+                  <div style={{ marginTop: 12 }}>
+                    <Recharts.ResponsiveContainer width="100%" height={240}>
+                      <Recharts.BarChart data={[
+                        { name: 'Exit', value: (selectedResult.reasoning.confidence_breakdown.exit_similarity || 0) * 100 },
+                        { name: 'Guard', value: (selectedResult.reasoning.confidence_breakdown.guard_confidence || 0) * 100 },
+                        { name: 'Device', value: (selectedResult.reasoning.confidence_breakdown.device_attribution_confidence || 0) * 100 }
+                      ]}>
+                        <Recharts.CartesianGrid strokeDasharray="3 3" />
+                        <Recharts.XAxis dataKey="name" />
+                        <Recharts.YAxis tickFormatter={(v) => `${Number(v).toFixed(2)}%`} />
+                        <Recharts.Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
+                        <Recharts.Bar dataKey="value" fill="#8e44ad" name="Contribution %" />
+                      </Recharts.BarChart>
+                    </Recharts.ResponsiveContainer>
+                  </div>
+                ) : null}
+                {Array.isArray(selectedResult.reasoning.low_confidence_reasons) && selectedResult.reasoning.low_confidence_reasons.length > 0 && (
                   <div style={{marginTop: '10px'}}>
-                    <div><strong>Why Confidence Is Low</strong></div>
+                    <div><strong>Confidence Breakdown Reasons</strong></div>
                     <ul style={{marginTop: '6px'}}>
                       {selectedResult.reasoning.low_confidence_reasons.map((reason, idx) => (
                         <li key={idx}>{reason}</li>
@@ -471,6 +583,41 @@ function AnalysisResults() {
             </tbody>
           </table>
         </div>
+        {exits.length > 0 && (
+          <div className="card">
+            <h2>Exit Probability Estimates</h2>
+            <div style={{ marginBottom: 8, color: '#666' }}>
+              These are the top exit nodes ranked by aggregated confidence from analysis results.
+              Score blends exit match and overall path confidence; supporting flows shows contributing flows count.
+            </div>
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Exit Fingerprint</th>
+                  <th>Nickname</th>
+                  <th>IP Address</th>
+                  <th>Score</th>
+                  <th>Avg Exit Match</th>
+                  <th>Avg Path Confidence</th>
+                  <th>Supporting Flows</th>
+                </tr>
+              </thead>
+              <tbody>
+                {exits.map(exit => (
+                  <tr key={exit.fingerprint}>
+                    <td>{exit.fingerprint.substring(0, 16)}...</td>
+                    <td>{exit.nickname || 'N/A'}</td>
+                    <td>{exit.ip_address}</td>
+                    <td>{(exit.score * 100).toFixed(2)}%</td>
+                    <td>{(exit.avg_exit_match * 100).toFixed(2)}%</td>
+                    <td>{(exit.avg_path_confidence * 100).toFixed(2)}%</td>
+                    <td>{exit.supporting_flows}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
     </div>
   )
