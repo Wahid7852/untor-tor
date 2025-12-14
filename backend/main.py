@@ -51,6 +51,10 @@ async def lifespan(app: FastAPI):
         collector = TorCollector()
         await collector.collect_all()
         try:
+            await collector.cache_consensus()
+        except Exception:
+            pass
+        try:
             from database.connection import AsyncSessionLocal, get_redis
             from sqlalchemy import select
             from database.models import Relay
