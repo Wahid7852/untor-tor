@@ -257,13 +257,37 @@ function FlowViewer() {
                 ids.forEach(id => next.add(id))
                 setAnalyzingIds(next)
                 try {
-                  const response = await axios.post(`${API_BASE}/analyze-flows`, { flow_ids: ids, defer_persist: true, skip_side_channel: true, concurrency: Math.min(12, (navigator.hardwareConcurrency || 8) * 2) })
-                  const results = Array.isArray(response.data?.results) ? response.data.results : []
-                  const successCount = results.filter(r => r && r.success).length
-                  const failCount = results.length - successCount
-                  setAnalysisBanner({ type: 'success', message: `Analyzed ${successCount}/${results.length || visible.length} flows • ${failCount} failed. Refreshing...` })
-                  await fetchFlows()
-                  setTimeout(() => setAnalysisBanner(null), 3000)
+                  const response = await axios.post(`${API_BASE}/analyze-flows-async`, { flow_ids: ids, defer_persist: true, skip_side_channel: true, concurrency: Math.min(12, (navigator.hardwareConcurrency || 8) * 2) })
+                  const jobId = response.data?.job_id
+                  if (!jobId) throw new Error('No job id')
+                  let lastDone = 0
+                  const poll = async () => {
+                    try {
+                      const s = await axios.get(`${API_BASE}/analysis/job-status/${jobId}`, { validateStatus: ss => (ss >= 200 && ss < 300) || ss === 304 })
+                      const st = s.data || {}
+                      const done = st.done || 0
+                      const total = st.total || ids.length
+                      const failed = st.failed || 0
+                      lastDone = done
+                      setAnalysisBanner({ type: 'info', message: `Analyzing ${done}/${total} • ${failed} failed...` })
+                      if (st.status === 'complete' || done >= total) {
+                        setAnalysisBanner({ type: 'success', message: `Analyzed ${done}/${total} • ${failed} failed. Refreshing...` })
+                        await fetchFlows()
+                        setTimeout(() => setAnalysisBanner(null), 2500)
+                        return true
+                      }
+                      return false
+                    } catch {
+                      return false
+                    }
+                  }
+                  let finished = await poll()
+                  let tries = 0
+                  while (!finished && tries < 120) {
+                    await new Promise(r => setTimeout(r, 1000))
+                    finished = await poll()
+                    tries++
+                  }
                 } catch (e) {
                   if (e?.response?.status === 404) {
                     try {

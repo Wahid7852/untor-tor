@@ -33,11 +33,131 @@ tor_collector = TorCollector()
 
 _system_state = {"pcap": None, "tor_refresh": None, "server_time": None}
 
+async def _process_pcap_job(file_id: str, file_path: str, filename: str):
+    try:
+        from database.connection import AsyncSessionLocal, get_redis
+        async with AsyncSessionLocal() as db:
+            redis = await get_redis()
+            flow_ids = await flow_processor.process_pcap(file_path, db_session=db)
+            flows = []
+            if flow_ids:
+                result = await db.execute(select(Flow).where(Flow.id.in_(flow_ids)))
+                flows = list(result.scalars().all())
+            relay_result = await db.execute(select(Relay).where(Relay.is_valid == True))
+            relays_list = list(relay_result.scalars().all())
+            known_relays = {r.ip_address for r in relays_list}
+            TOR_SPECIFIC_PORTS = [9001, 9030, 9050, 9051, 9150, 9151, 9100, 9101]
+            predictions = ml_classifier.predict_batch(flows, threshold=0.15)
+            tor_flows = []
+            for flow, (is_tor, confidence) in zip(flows, predictions):
+                final_confidence = confidence if confidence else 0.0
+                if flow.dst_ip in known_relays or flow.src_ip in known_relays:
+                    flow.is_tor_predicted = True
+                    final_confidence = 0.95
+                elif flow.dst_port in TOR_SPECIFIC_PORTS or flow.src_port in TOR_SPECIFIC_PORTS:
+                    flow.is_tor_predicted = True
+                    if confidence > 0.7:
+                        final_confidence = min(0.9, confidence + 0.05)
+                    else:
+                        final_confidence = max(0.75, confidence)
+                elif is_tor:
+                    flow.is_tor_predicted = True
+                    final_confidence = confidence
+                elif not flow.is_tor_predicted:
+                    if flow.entropy_score is not None and flow.entropy_score > 0.2:
+                        flow.is_tor_predicted = True
+                        final_confidence = max(confidence, 0.6) if confidence > 0.4 else 0.6
+                    elif not flow.is_tor_predicted and flow.iat_std is not None and flow.iat_std < 0.5:
+                        if flow.entropy_score is not None and flow.entropy_score > 0.1:
+                            flow.is_tor_predicted = True
+                            final_confidence = max(confidence, 0.55) if confidence > 0.4 else 0.55
+                    elif not flow.is_tor_predicted and flow.burst_count is not None and flow.burst_count > 0:
+                        if flow.packet_count and flow.packet_count > 2:
+                            flow.is_tor_predicted = True
+                            final_confidence = max(confidence, 0.5) if confidence > 0.4 else 0.5
+                    elif not flow.is_tor_predicted and flow.entropy_score is not None and flow.entropy_score > 0.1:
+                        if flow.packet_count and flow.packet_count > 1:
+                            flow.is_tor_predicted = True
+                            final_confidence = max(confidence, 0.5) if confidence > 0.4 else 0.5
+                if not flow.is_tor_predicted:
+                    if flow.byte_count and flow.packet_count:
+                        avg_packet_size = flow.byte_count / flow.packet_count
+                        if 300 <= avg_packet_size <= 2000:
+                            if flow.entropy_score and flow.entropy_score > 0.2:
+                                flow.is_tor_predicted = True
+                                final_confidence = max(confidence, 0.45) if confidence > 0.4 else 0.45
+                if not flow.is_tor_predicted:
+                    flow.tor_confidence = confidence if confidence else 0.0
+                else:
+                    flow.tor_confidence = final_confidence
+                if flow.is_tor_predicted:
+                    tor_flows.append({
+                        'id': flow.id,
+                        'src_ip': flow.src_ip,
+                        'dst_ip': flow.dst_ip,
+                        'is_tor_predicted': flow.is_tor_predicted,
+                        'start_time': flow.start_time.isoformat() if flow.start_time else None,
+                        'end_time': flow.end_time.isoformat() if flow.end_time else None,
+                        'burst_count': flow.burst_count or 0,
+                        'burst_duration': flow.burst_duration or 0.0,
+                        'iat_mean': flow.iat_mean or 0.0,
+                        'iat_std': flow.iat_std or 0.0,
+                        'packet_count': flow.packet_count or 0
+                    })
+                db.add(flow)
+            await db.commit()
+            store_pcap_path(file_id, file_path, expires_in_hours=24)
+            if tor_flows:
+                correlation_engine.initialize_side_channel_analyzer(file_path, tor_flows)
+            detected_count = len(tor_flows)
+            try:
+                if redis:
+                    import json
+                    await redis.setex("pcap:processing", 900, json.dumps({
+                        "status": "done",
+                        "file_id": file_id,
+                        "flows_extracted": len(flow_ids),
+                        "tor_flows_detected": detected_count,
+                        "finished_at": datetime.utcnow().isoformat()
+                    }))
+                else:
+                    _system_state["pcap"] = {
+                        "status": "done",
+                        "file_id": file_id,
+                        "flows_extracted": len(flow_ids),
+                        "tor_flows_detected": detected_count,
+                        "finished_at": datetime.utcnow().isoformat()
+                    }
+            except Exception:
+                pass
+    except Exception as e:
+        try:
+            from database.connection import get_redis
+            redis = await get_redis()
+            if redis:
+                import json
+                await redis.setex("pcap:processing", 900, json.dumps({
+                    "status": "error",
+                    "file_id": file_id,
+                    "message": str(e),
+                    "finished_at": datetime.utcnow().isoformat()
+                }))
+            else:
+                _system_state["pcap"] = {
+                    "status": "error",
+                    "file_id": file_id,
+                    "message": str(e),
+                    "finished_at": datetime.utcnow().isoformat()
+                }
+        except Exception:
+            pass
+
 
 @router.post("/upload-pcap")
 async def upload_pcap(
     file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    async_process: bool = False
 ):
     """Upload and process PCAP file"""
     if not file.filename or not file.filename.endswith(('.pcap', '.pcapng')):
@@ -91,6 +211,15 @@ async def upload_pcap(
                 "file_id": file_id,
                 "filename": file.filename,
                 "started_at": datetime.utcnow().isoformat()
+            }
+        if async_process:
+            import asyncio as aio
+            aio.create_task(_process_pcap_job(file_id, file_path, file.filename))
+            return {
+                "accepted": True,
+                "status": "processing",
+                "file_id": file_id,
+                "message": "Upload accepted and processing started"
             }
         flow_ids = await flow_processor.process_pcap(file_path, db_session=db)
         
@@ -281,6 +410,171 @@ async def upload_pcap(
         except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"Error processing PCAP: {str(e)}")
+
+class AnalyzeAsyncRequest(BaseModel):
+    flow_ids: List[str]
+    defer_persist: bool = True
+    skip_side_channel: bool = True
+    concurrency: Optional[int] = None
+
+@router.post("/analyze-flows-async")
+async def analyze_flows_async(
+    req: AnalyzeAsyncRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    ids = list(set(req.flow_ids or []))
+    if not ids:
+        raise HTTPException(status_code=400, detail="No flow IDs provided")
+    import uuid as _uuid
+    job_id = str(_uuid.uuid4())
+    redis = await get_redis()
+    initial = {"status": "running", "total": len(ids), "done": 0, "failed": 0, "job_id": job_id}
+    if redis:
+        try:
+            import json
+            await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
+        except Exception:
+            pass
+    else:
+        if "_analysis_jobs" not in _system_state:
+            _system_state["_analysis_jobs"] = {}
+        _system_state["_analysis_jobs"][job_id] = initial
+    async def _run():
+        from database.connection import AsyncSessionLocal
+        async with AsyncSessionLocal() as pdb:
+            flows_result = await pdb.execute(select(Flow).where(Flow.id.in_(ids)))
+            flows = list(flows_result.scalars().all())
+            all_tor_flows_result = await pdb.execute(select(Flow).where(Flow.is_tor_predicted == True))
+            all_tor_flows = list(all_tor_flows_result.scalars().all())
+            pcap_paths = {}
+            for f in flows:
+                try:
+                    pcap_paths[f.id] = get_pcap_path_by_flow_id(f.id)
+                except Exception:
+                    pcap_paths[f.id] = None
+            import asyncio as aio
+            max_workers = req.concurrency if isinstance(req.concurrency, int) and req.concurrency > 0 else None
+            if max_workers is None:
+                try:
+                    import os as _os
+                    cpu = _os.cpu_count() or 4
+                    max_workers = max(4, min(12, cpu * 2))
+                except Exception:
+                    max_workers = 6
+            sem = aio.Semaphore(max_workers)
+            async def analyze_one(f: Flow):
+                nonlocal initial
+                try:
+                    if not f.is_tor_predicted:
+                        initial["failed"] += 1
+                        return
+                    pcap_path = pcap_paths.get(f.id)
+                    if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+                        try:
+                            tor_flows_dict_global = [{
+                                'id': tf.id,
+                                'src_ip': tf.src_ip,
+                                'dst_ip': tf.dst_ip,
+                                'is_tor_predicted': tf.is_tor_predicted,
+                                'start_time': tf.start_time.isoformat() if tf.start_time else None,
+                                'end_time': tf.end_time.isoformat() if tf.end_time else None,
+                                'burst_count': tf.burst_count or 0,
+                                'burst_duration': tf.burst_duration or 0.0,
+                                'iat_mean': tf.iat_mean or 0.0,
+                                'iat_std': tf.iat_std or 0.0,
+                                'packet_count': tf.packet_count or 0
+                            } for tf in all_tor_flows]
+                            correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
+                        except Exception:
+                            pass
+                    ar = await correlation_engine.correlate_flow(
+                        f,
+                        pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
+                        all_flows=all_tor_flows,
+                        db=pdb
+                    )
+                    if not ar:
+                        initial["failed"] += 1
+                        return
+                    try:
+                        er = await pdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
+                        exit_relay = er.scalar_one_or_none()
+                    except Exception:
+                        exit_relay = None
+                    if req.defer_persist and exit_relay:
+                        try:
+                            await guard_estimator.update_guard_estimate(f, exit_relay, ar.exit_match_score or 0.5, pdb)
+                        except Exception:
+                            pass
+                    initial["done"] += 1
+                except Exception:
+                    initial["failed"] += 1
+                finally:
+                    try:
+                        if redis:
+                            import json
+                            await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
+                        else:
+                            _system_state["_analysis_jobs"][job_id] = initial
+                    except Exception:
+                        pass
+            async def wrapped(f):
+                async with sem:
+                    return await analyze_one(f)
+            await aio.gather(*[wrapped(f) for f in flows], return_exceptions=False)
+            try:
+                await pdb.commit()
+            except Exception:
+                try:
+                    await pdb.rollback()
+                except Exception:
+                    pass
+            initial["status"] = "complete"
+            try:
+                if redis:
+                    import json
+                    await redis.setex(f"analysis:job:{job_id}", 1800, json.dumps(initial))
+                else:
+                    _system_state["_analysis_jobs"][job_id] = initial
+            except Exception:
+                pass
+    import asyncio as aio
+    aio.create_task(_run())
+    return {"job_id": job_id, "status": "running", "total": len(ids)}
+
+@router.get("/analysis/job-status/{job_id}")
+async def analysis_job_status(job_id: str):
+    redis = await get_redis()
+    if redis:
+        try:
+            js = await redis.get(f"analysis:job:{job_id}")
+            if js:
+                import json
+                return json.loads(js)
+        except Exception:
+            pass
+    state = (_system_state.get("_analysis_jobs") or {}).get(job_id)
+    if state:
+        return state
+    raise HTTPException(status_code=404, detail="Job not found")
+
+@router.post("/relays/map/refresh")
+async def refresh_map_async():
+    try:
+        import asyncio as aio
+        async def _run():
+            try:
+                await tor_collector.cache_consensus()
+                from database.connection import get_redis
+                redis = await get_redis()
+                if redis:
+                    await redis.setex("tor:map:refresh:status", 300, "complete")
+            except Exception:
+                pass
+        aio.create_task(_run())
+        return {"accepted": True, "status": "running"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/analyze-flow/{flow_id}")

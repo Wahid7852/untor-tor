@@ -279,21 +279,21 @@ function Dashboard() {
             })
           }
         }
-      })
+      }, { params: { async_process: true } })
 
       setUploadResult({
         success: true,
-        message: `Uploaded successfully! Extracted ${response.data.flows_extracted} flows, detected ${response.data.tor_flows_detected} Tor flows.`
+        message: response.data.accepted ? `Upload accepted. Processing...` : `Uploaded successfully! Extracted ${response.data.flows_extracted} flows, detected ${response.data.tor_flows_detected} Tor flows.`
       })
       try {
         setSystemStatus(prev => ({
           ...(prev || {}),
           pcap: {
-            status: 'done',
+            status: response.data.accepted ? 'processing' : 'done',
             file_id: response.data.file_id,
             flows_extracted: response.data.flows_extracted,
             tor_flows_detected: response.data.tor_flows_detected,
-            finished_at: new Date().toISOString()
+            finished_at: response.data.accepted ? undefined : new Date().toISOString()
           }
         }))
       } catch {}
