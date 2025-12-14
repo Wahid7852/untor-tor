@@ -120,14 +120,13 @@ async def _process_pcap_job(file_id: str, file_path: str, filename: str):
                         "tor_flows_detected": detected_count,
                         "finished_at": datetime.utcnow().isoformat()
                     }))
-                else:
-                    _system_state["pcap"] = {
-                        "status": "done",
-                        "file_id": file_id,
-                        "flows_extracted": len(flow_ids),
-                        "tor_flows_detected": detected_count,
-                        "finished_at": datetime.utcnow().isoformat()
-                    }
+                _system_state["pcap"] = {
+                    "status": "done",
+                    "file_id": file_id,
+                    "flows_extracted": len(flow_ids),
+                    "tor_flows_detected": detected_count,
+                    "finished_at": datetime.utcnow().isoformat()
+                }
             except Exception:
                 pass
     except Exception as e:
@@ -142,13 +141,12 @@ async def _process_pcap_job(file_id: str, file_path: str, filename: str):
                     "message": str(e),
                     "finished_at": datetime.utcnow().isoformat()
                 }))
-            else:
-                _system_state["pcap"] = {
-                    "status": "error",
-                    "file_id": file_id,
-                    "message": str(e),
-                    "finished_at": datetime.utcnow().isoformat()
-                }
+            _system_state["pcap"] = {
+                "status": "error",
+                "file_id": file_id,
+                "message": str(e),
+                "finished_at": datetime.utcnow().isoformat()
+            }
         except Exception:
             pass
 
@@ -205,13 +203,12 @@ async def upload_pcap(
                 }))
             except Exception:
                 pass
-        else:
-            _system_state["pcap"] = {
-                "status": "processing",
-                "file_id": file_id,
-                "filename": file.filename,
-                "started_at": datetime.utcnow().isoformat()
-            }
+        _system_state["pcap"] = {
+            "status": "processing",
+            "file_id": file_id,
+            "filename": file.filename,
+            "started_at": datetime.utcnow().isoformat()
+        }
         if async_process:
             import asyncio as aio
             aio.create_task(_process_pcap_job(file_id, file_path, file.filename))
@@ -1973,9 +1970,9 @@ async def get_system_status(request: Request = None):
                         pcap = {"raw": pp}
             except Exception:
                 pass
-        else:
-            if _system_state.get("pcap"):
-                pcap = _system_state["pcap"]
+        # Prefer in-memory fallback when Redis is absent or empty
+        if (not pcap or (isinstance(pcap, dict) and not pcap.get("status"))) and _system_state.get("pcap"):
+            pcap = _system_state["pcap"]
         payload = {
             "tor_refresh": tor_refresh,
             "pcap": pcap,
