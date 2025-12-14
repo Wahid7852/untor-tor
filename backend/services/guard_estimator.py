@@ -12,7 +12,7 @@ class GuardEstimator:
             select(Relay).where(
                 Relay.is_guard == True,
                 Relay.is_valid == True
-            )
+            ).limit(200)
         )
         guards = list(guard_result.scalars().all())
         
@@ -21,7 +21,10 @@ class GuardEstimator:
         
         guard_probs = await self._compute_guard_probabilities(guards, exit_relay, flow)
         
-        for guard, prob in zip(guards, guard_probs):
+        pairs = list(zip(guards, guard_probs))
+        pairs.sort(key=lambda gp: gp[1], reverse=True)
+        top_n = min(50, len(pairs))
+        for guard, prob in pairs[:top_n]:
             estimate_result = await db.execute(
                 select(GuardEstimate).where(
                     GuardEstimate.guard_fingerprint == guard.id
@@ -49,7 +52,7 @@ class GuardEstimator:
                 db.add(estimate)
         
         await db.flush()
-    
+
     async def _compute_guard_probabilities(self, guards: List[Relay], exit_relay: Relay, flow: Flow) -> List[float]:
         """Compute probability of each guard leading to this exit"""
         # Simplified Tor routing probability
@@ -103,6 +106,7 @@ class GuardEstimator:
     async def monte_carlo_sample(self, db, exit_relay: Relay, n_samples: int | None = None) -> Dict[str, float]:
         if n_samples is None:
             n_samples = settings.MONTE_CARLO_SAMPLES
+        n_samples = min(n_samples, 2000)
         
         guard_result = await db.execute(
             select(Relay).where(
@@ -136,4 +140,3 @@ class GuardEstimator:
             guard_probs[guard.id] = float(counts[i] / n_samples)
         
         return guard_probs
-
