@@ -4,7 +4,6 @@ import os
 
 
 class Settings(BaseSettings):
-    # Server settings
     HOST: str = "0.0.0.0"
     PORT: int = 8000
     DEBUG: bool = False
@@ -16,14 +15,13 @@ class Settings(BaseSettings):
     # For local: postgresql://postgres:postgres@localhost:5432/tor_analysis
     # For Supabase (direct): postgresql://postgres:[PASSWORD]@db.[PROJECT_REF].supabase.co:5432/postgres
     # For Supabase (pooled): postgresql://postgres.[PROJECT_REF]:[PASSWORD]@aws-0-[REGION].pooler.supabase.com:6543/postgres
-    DATABASE_URL: str = "postgresql://postgres:postgres@localhost:5432/tor_analysis"
+    DATABASE_URL: str = "postgresql://postgres:Wahid%4078521@db.yvmbuepxujtmiujapimx.supabase.co:5432/postgres"
     
     # Redis
     # For local: redis://localhost:6379/0
     # For Upstash: redis://default:[PASSWORD]@[ENDPOINT]:[PORT]
     # For Redis Cloud: redis://default:[PASSWORD]@[ENDPOINT]:[PORT]
-    REDIS_URL: str = "redis://localhost:6379/0"
-    # Optional Upstash REST credentials to auto-derive REDIS_URL when not provided
+    REDIS_URL: str = "rediss://default:ATelAAIncDExMmI1YmM0MmNlOGE0NGEzYmNlN2IwMjAzOTIwYzUyN3AxMTQyNDU@informed-eel-14245.upstash.io:6379"
     UPSTASH_REDIS_REST_URL: str = ""
     UPSTASH_REDIS_REST_TOKEN: str = ""
     
@@ -52,10 +50,12 @@ class Settings(BaseSettings):
     DTW_WINDOW_SIZE: int = 10
     MIN_CORRELATION_SCORE: float = 0.3
     MAX_CANDIDATE_EXITS: int = 30
+    FAST_MAX_CANDIDATE_EXITS: int = 10
     
     # Path reconstruction
     MAX_CIRCUIT_PATHS: int = 1000
     MONTE_CARLO_SAMPLES: int = 10000
+    FAST_MONTE_CARLO_SAMPLES: int = 500
     BAYESIAN_ALPHA: float = 1.0
     BAYESIAN_BETA: float = 1.0
     
