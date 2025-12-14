@@ -583,10 +583,12 @@ function Dashboard() {
             <h3>Analysis Results</h3>
             <p className="stat-value">{stats?.analysis_results || 0}</p>
           </div>
-          <div className="stat-card">
-            <h3>Top Guard Estimates</h3>
-            <p className="stat-value">{stats?.top_guards || 0}</p>
-          </div>
+          {((stats?.top_guards || 0) > 0) && (
+            <div className="stat-card">
+              <h3>Top Guard Estimates</h3>
+              <p className="stat-value">{stats?.top_guards || 0}</p>
+            </div>
+          )}
         </div>
 
         <div className="card">
