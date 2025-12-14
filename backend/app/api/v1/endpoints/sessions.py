@@ -1,6 +1,3 @@
-"""
-Analysis session endpoints
-"""
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -41,7 +38,6 @@ async def create_session(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """Create a new analysis session"""
     session = AnalysisSession(
         name=session_data.name,
         description=session_data.description,
@@ -62,7 +58,6 @@ async def list_sessions(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """List analysis sessions"""
     query = select(AnalysisSession)
     
     # Filter by status if provided
@@ -99,7 +94,6 @@ async def get_session(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """Get session details"""
     result = await db.execute(
         select(AnalysisSession).where(AnalysisSession.id == session_id)
     )

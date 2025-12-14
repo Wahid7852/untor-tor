@@ -1,6 +1,3 @@
-"""
-Audit logging middleware
-"""
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 from datetime import datetime
@@ -9,7 +6,6 @@ import json
 
 
 class AuditMiddleware(BaseHTTPMiddleware):
-    """Middleware to log all API requests"""
     
     async def dispatch(self, request: Request, call_next: Callable):
         # Skip audit for health checks and static files

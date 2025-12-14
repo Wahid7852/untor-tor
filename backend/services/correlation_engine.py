@@ -217,14 +217,6 @@ class CorrelationEngine:
         return None
     
     async def correlate_flow(self, flow: Flow, pcap_path: Optional[str] = None, all_flows: Optional[List[Flow]] = None, db: Optional[AsyncSession] = None, fast_mode: bool = False) -> Optional[AnalysisResult]:
-        """Correlate a flow with Tor network and create analysis result
-        
-        Args:
-            flow: Flow to analyze
-            pcap_path: Optional path to PCAP file for side-channel analysis
-            all_flows: Optional list of all flows for context
-            db: Optional database session to use (if None, creates a new one)
-        """
         # Use provided session or create a new one
         use_provided_session = db is not None
         
@@ -391,7 +383,6 @@ class CorrelationEngine:
         return result
     
     def initialize_side_channel_analyzer(self, pcap_path: str, tor_flows: List[Dict]):
-        """Initialize side-channel analyzer with PCAP and Tor flows (cached per PCAP path)"""
         analyzer = self._sca_cache.get(pcap_path)
         if not analyzer:
             analyzer = SideChannelAnalyzer()

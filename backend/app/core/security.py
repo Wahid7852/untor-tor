@@ -1,6 +1,3 @@
-"""
-Security utilities for authentication and authorization
-"""
 from datetime import datetime, timedelta
 from typing import Optional
 from jose import JWTError, jwt
@@ -20,7 +17,6 @@ ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
 
 def verify_password(plain_password: bytes | str, hashed_password: bytes | str) -> bool:
-    """Verify a password against a hash"""
     try:
         hashed_bytes: bytes = (
             hashed_password.encode('utf-8') if isinstance(hashed_password, str) else hashed_password
@@ -34,7 +30,6 @@ def verify_password(plain_password: bytes | str, hashed_password: bytes | str) -
 
 
 def get_password_hash(password: str) -> str:
-    """Hash a password using bcrypt"""
     password_bytes = password.encode('utf-8')
     if len(password_bytes) > 72:
         password_bytes = password_bytes[:72]
@@ -46,7 +41,6 @@ def get_password_hash(password: str) -> str:
 
 
 def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    """Create a JWT access token"""
     to_encode = data.copy()
     if expires_delta:
         expire = datetime.utcnow() + expires_delta
@@ -61,7 +55,6 @@ async def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db)
 ) -> User:
-    """Get current authenticated user"""
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -86,14 +79,12 @@ async def get_current_user(
 async def get_current_active_user(
     current_user: User = Depends(get_current_user)
 ) -> User:
-    """Get current active user"""
     if not current_user.is_active:
         raise HTTPException(status_code=400, detail="Inactive user")
     return current_user
 
 
 def require_role(required_role: str):
-    """Dependency to require a specific role"""
     async def role_checker(current_user: User = Depends(get_current_active_user)):
         if current_user.role != required_role and current_user.role != "administrator":
             raise HTTPException(

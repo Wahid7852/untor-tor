@@ -1,6 +1,3 @@
-"""
-Authentication endpoints
-"""
 from fastapi import APIRouter, Depends, HTTPException, status, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -59,7 +56,6 @@ async def login(
     password: str = Form(...),
     db: AsyncSession = Depends(get_db)
 ):
-    """Login endpoint"""
     result = await db.execute(
         select(User).where(User.username == username)
     )
@@ -98,7 +94,6 @@ async def register(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user)
 ):
-    """Register new user (admin only)"""
     # Only administrators can create users
     if current_user.role != "administrator":
         raise HTTPException(
@@ -145,6 +140,5 @@ async def register(
 async def get_current_user_info(
     current_user: User = Depends(get_current_active_user)
 ):
-    """Get current user information"""
     return current_user
 
