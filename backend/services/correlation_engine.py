@@ -134,7 +134,7 @@ class CorrelationEngine:
         
         return exits
     
-    async def find_matching_exit(self, flow: Flow, db: AsyncSession) -> Optional[Tuple[Relay, float]]:
+    async def find_matching_exit(self, flow: Flow, db: AsyncSession, fast_mode: bool = False) -> Optional[Tuple[Relay, float]]:
         """Find the best matching exit relay for a flow (optimized with caching)"""
         from sqlalchemy import select
         
@@ -156,6 +156,12 @@ class CorrelationEngine:
         
         if not active_exits:
             active_exits = await self._get_cached_all_exits(db)
+            if not active_exits:
+                try:
+                    await self.tor_collector.collect_all(force=True)
+                except Exception:
+                    pass
+                active_exits = await self._get_cached_all_exits(db)
         
         if not active_exits:
             any_exit_result = await db.execute(
@@ -164,10 +170,15 @@ class CorrelationEngine:
             any_exit = any_exit_result.scalar_one_or_none()
             if any_exit:
                 return (any_exit, 0.3)
+            # As a last resort, pick any relay to avoid hard failure in batch
+            any_relay_result = await db.execute(select(Relay).limit(1))
+            any_relay = any_relay_result.scalar_one_or_none()
+            if any_relay:
+                return (any_relay, 0.1)
             return None
         
-        if len(active_exits) > settings.MAX_CANDIDATE_EXITS:
-            active_exits = sorted(active_exits, key=lambda r: r.bandwidth or 0, reverse=True)[:settings.MAX_CANDIDATE_EXITS]
+        if len(active_exits) > (settings.FAST_MAX_CANDIDATE_EXITS if fast_mode else settings.MAX_CANDIDATE_EXITS):
+            active_exits = sorted(active_exits, key=lambda r: r.bandwidth or 0, reverse=True)[:(settings.FAST_MAX_CANDIDATE_EXITS if fast_mode else settings.MAX_CANDIDATE_EXITS)]
         
         flow_sig = self.compute_flow_timing_signature(flow)
         
@@ -205,7 +216,7 @@ class CorrelationEngine:
         
         return None
     
-    async def correlate_flow(self, flow: Flow, pcap_path: Optional[str] = None, all_flows: Optional[List[Flow]] = None, db: Optional[AsyncSession] = None) -> Optional[AnalysisResult]:
+    async def correlate_flow(self, flow: Flow, pcap_path: Optional[str] = None, all_flows: Optional[List[Flow]] = None, db: Optional[AsyncSession] = None, fast_mode: bool = False) -> Optional[AnalysisResult]:
         """Correlate a flow with Tor network and create analysis result
         
         Args:
@@ -220,18 +231,18 @@ class CorrelationEngine:
         if use_provided_session:
             if db is None:
                 return None
-            return await self._correlate_flow_with_session(flow, pcap_path, db, commit=False)
+            return await self._correlate_flow_with_session(flow, pcap_path, db, commit=False, fast_mode=fast_mode)
         else:
             # Create a new session
             async with AsyncSessionLocal() as db:
-                return await self._correlate_flow_with_session(flow, pcap_path, db, commit=True)
+                return await self._correlate_flow_with_session(flow, pcap_path, db, commit=True, fast_mode=fast_mode)
     
-    async def _correlate_flow_with_session(self, flow: Flow, pcap_path: Optional[str], db: AsyncSession, commit: bool = True) -> Optional[AnalysisResult]:
+    async def _correlate_flow_with_session(self, flow: Flow, pcap_path: Optional[str], db: AsyncSession, commit: bool = True, fast_mode: bool = False) -> Optional[AnalysisResult]:
         """Internal method to correlate flow with a specific session"""
         if db is None:
             raise RuntimeError("Database session not provided")
         # Use the provided session for find_matching_exit to avoid creating new sessions
-        exit_match = await self.find_matching_exit(flow, db)
+        exit_match = await self.find_matching_exit(flow, db, fast_mode=fast_mode)
         
         if not exit_match:
             from sqlalchemy import select
@@ -252,11 +263,16 @@ class CorrelationEngine:
                 if any_exit:
                     exit_match = (any_exit, 0.1)
                 else:
-                    return None
+                    any_relay_result = await db.execute(select(Relay).limit(1))
+                    any_relay = any_relay_result.scalar_one_or_none()
+                    if any_relay:
+                        exit_match = (any_relay, 0.1)
+                    else:
+                        return None
         
         exit_relay, exit_score = exit_match
         
-        path_result = await self.reconstruct_path(flow, exit_relay, exit_score, db)
+        path_result = await self.reconstruct_path(flow, exit_relay, exit_score, db, fast_mode=fast_mode)
         
         device_attribution_confidence = None
         side_channel_correlation = None
@@ -416,7 +432,7 @@ class CorrelationEngine:
         
         return relays
     
-    async def reconstruct_path(self, flow: Flow, exit_relay: Relay, exit_score: float, db: AsyncSession) -> dict:
+    async def reconstruct_path(self, flow: Flow, exit_relay: Relay, exit_score: float, db: AsyncSession, fast_mode: bool = False) -> dict:
         """Reconstruct guard -> middle -> exit path (with caching)"""
         from sqlalchemy import select
         import random
@@ -455,7 +471,7 @@ class CorrelationEngine:
                 'alternatives': []
             }
         
-        guard_prob_map = await ge.monte_carlo_sample(db, exit_relay)
+        guard_prob_map = None if fast_mode else await ge.monte_carlo_sample(db, exit_relay)
         if guard_prob_map:
             sorted_guards = sorted(guards, key=lambda g: guard_prob_map.get(g.id, 0.0), reverse=True)
             selected_guard = sorted_guards[0]
