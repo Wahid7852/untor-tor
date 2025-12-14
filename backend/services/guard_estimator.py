@@ -24,22 +24,22 @@ class GuardEstimator:
         pairs = list(zip(guards, guard_probs))
         pairs.sort(key=lambda gp: gp[1], reverse=True)
         top_n = min(50, len(pairs))
-        for guard, prob in pairs[:top_n]:
-            estimate_result = await db.execute(
-                select(GuardEstimate).where(
-                    GuardEstimate.guard_fingerprint == guard.id
-                )
-            )
-            estimate = estimate_result.scalar_one_or_none()
-            
-            if estimate:
-                estimate.alpha += correlation_score * prob
-                estimate.beta += correlation_score * (1 - prob)
-                estimate.posterior_probability = estimate.alpha / (estimate.alpha + estimate.beta)
-                estimate.supporting_flows_count += 1
-                estimate.last_updated = datetime.utcnow()
+        top_pairs = pairs[:top_n]
+        top_ids = [g.id for g, _ in top_pairs]
+        existing_q = await db.execute(
+            select(GuardEstimate).where(GuardEstimate.guard_fingerprint.in_(top_ids))
+        )
+        existing = {ge.guard_fingerprint: ge for ge in list(existing_q.scalars().all())}
+        for guard, prob in top_pairs:
+            ge = existing.get(guard.id)
+            if ge:
+                ge.alpha += correlation_score * prob
+                ge.beta += correlation_score * (1 - prob)
+                ge.posterior_probability = ge.alpha / (ge.alpha + ge.beta)
+                ge.supporting_flows_count += 1
+                ge.last_updated = datetime.utcnow()
             else:
-                estimate = GuardEstimate(
+                db.add(GuardEstimate(
                     guard_fingerprint=guard.id,
                     prior_probability=prob,
                     posterior_probability=prob,
@@ -48,8 +48,7 @@ class GuardEstimator:
                     beta=settings.BAYESIAN_BETA + correlation_score * (1 - prob),
                     supporting_flows_count=1,
                     first_observed=datetime.utcnow()
-                )
-                db.add(estimate)
+                ))
         
         await db.flush()
 
