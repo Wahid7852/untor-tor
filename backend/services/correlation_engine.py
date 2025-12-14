@@ -54,6 +54,7 @@ class CorrelationEngine:
     def __init__(self):
         self.tor_collector = TorCollector()
         self.side_channel_analyzer = None  # Will be initialized when PCAP path is available
+        self._sca_cache = {}
     
     def compute_flow_timing_signature(self, flow: Flow) -> np.ndarray:
         """Compute timing signature from flow features"""
@@ -374,10 +375,14 @@ class CorrelationEngine:
         return result
     
     def initialize_side_channel_analyzer(self, pcap_path: str, tor_flows: List[Dict]):
-        """Initialize side-channel analyzer with PCAP and Tor flows"""
-        self.side_channel_analyzer = SideChannelAnalyzer()
-        self.side_channel_analyzer.extract_non_tor_packets(pcap_path)
-        self.side_channel_analyzer.extract_tor_packet_timings(tor_flows)
+        """Initialize side-channel analyzer with PCAP and Tor flows (cached per PCAP path)"""
+        analyzer = self._sca_cache.get(pcap_path)
+        if not analyzer:
+            analyzer = SideChannelAnalyzer()
+            analyzer.extract_non_tor_packets(pcap_path)
+            analyzer.extract_tor_packet_timings(tor_flows)
+            self._sca_cache[pcap_path] = analyzer
+        self.side_channel_analyzer = analyzer
     
     async def _get_cached_relays(self, cache_key: str, query_func, db: AsyncSession):
         """Get cached relays or query and cache them (optimized)"""
