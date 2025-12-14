@@ -3,6 +3,7 @@ from database.models import Flow
 from database.connection import AsyncSessionLocal
 from typing import List
 from datetime import datetime
+import asyncio
 
 
 class FlowProcessor:
@@ -13,8 +14,7 @@ class FlowProcessor:
     
     async def process_pcap(self, pcap_path: str, db_session=None) -> List[str]:
         """Process PCAP file and return flow IDs"""
-        # Extract flows
-        flows = self.pcap_processor.extract_flows(pcap_path)
+        flows = await asyncio.to_thread(self.pcap_processor.extract_flows, pcap_path)
         
         # Store in database
         flow_ids = []
