@@ -20,6 +20,7 @@ from database.pcap_storage import store_pcap_path, get_pcap_path_by_flow_id
 from services.live_capture import get_live_capture
 from utils.tor_detector import check_tor_running, get_tor_socks_port, check_tor_browser_running, generate_test_tor_traffic
 from config.settings import settings
+from database.connection import get_redis
 
 router = APIRouter()
 
@@ -70,6 +71,18 @@ async def upload_pcap(
             f.write(chunk)
     
     try:
+        redis = await get_redis()
+        if redis:
+            try:
+                import json
+                await redis.setex("pcap:processing", 3600, json.dumps({
+                    "status": "processing",
+                    "file_id": file_id,
+                    "filename": file.filename,
+                    "started_at": datetime.utcnow().isoformat()
+                }))
+            except Exception:
+                pass
         flow_ids = await flow_processor.process_pcap(file_path, db_session=db)
         
         flows = []
@@ -211,6 +224,18 @@ async def upload_pcap(
         
         detected_count = len(tor_flows)
         
+        if redis:
+            try:
+                import json
+                await redis.setex("pcap:processing", 900, json.dumps({
+                    "status": "done",
+                    "file_id": file_id,
+                    "flows_extracted": len(flow_ids),
+                    "tor_flows_detected": detected_count,
+                    "finished_at": datetime.utcnow().isoformat()
+                }))
+            except Exception:
+                pass
         return {
             "file_id": file_id,
             "flows_extracted": len(flow_ids),
@@ -219,13 +244,27 @@ async def upload_pcap(
         }
     
     except Exception as e:
+        try:
+            redis = await get_redis()
+            if redis:
+                import json
+                await redis.setex("pcap:processing", 900, json.dumps({
+                    "status": "error",
+                    "file_id": file_id,
+                    "message": str(e),
+                    "finished_at": datetime.utcnow().isoformat()
+                }))
+        except Exception:
+            pass
         raise HTTPException(status_code=500, detail=f"Error processing PCAP: {str(e)}")
 
 
 @router.post("/analyze-flow/{flow_id}")
 async def analyze_flow(
     flow_id: str,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    defer_persist: bool = True,
+    skip_side_channel: bool = False
 ):
     """Analyze a single flow and correlate with Tor network"""
     result = await db.execute(select(Flow).where(Flow.id == flow_id))
@@ -260,13 +299,13 @@ async def analyze_flow(
     
     pcap_path = get_pcap_path_by_flow_id(flow_id)
     
-    if pcap_path and os.path.exists(pcap_path):
+    if not skip_side_channel and pcap_path and os.path.exists(pcap_path):
         correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict)
     
     try:
         analysis_result = await correlation_engine.correlate_flow(
             flow, 
-            pcap_path=pcap_path if pcap_path and os.path.exists(pcap_path) else None,
+            pcap_path=(pcap_path if (not skip_side_channel and pcap_path and os.path.exists(pcap_path)) else None),
             all_flows=all_tor_flows,
             db=db
         )
@@ -284,14 +323,50 @@ async def analyze_flow(
     if not exit_relay:
         return {"message": "Exit relay not found in database", "flow_id": flow_id, "success": False}
     
-    await guard_estimator.update_guard_estimate(
-        flow,
-        exit_relay,
-        analysis_result.exit_match_score or 0.5,
-        db
-    )
+    # Persist the analysis result immediately; defer heavier updates if requested
+    try:
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
     
-    await db.commit()
+    if defer_persist:
+        try:
+            import asyncio
+            async def _persist():
+                from database.connection import AsyncSessionLocal
+                async with AsyncSessionLocal() as pdb:
+                    try:
+                        fres = await pdb.execute(select(Flow).where(Flow.id == flow_id))
+                        pflow = fres.scalar_one_or_none()
+                        er = await pdb.execute(select(Relay).where(Relay.id == analysis_result.exit_fingerprint))
+                        pexit = er.scalar_one_or_none()
+                        if pflow and pexit:
+                            await guard_estimator.update_guard_estimate(
+                                pflow,
+                                pexit,
+                                analysis_result.exit_match_score or 0.5,
+                                pdb
+                            )
+                        await pdb.commit()
+                    except Exception:
+                        try:
+                            await pdb.rollback()
+                        except Exception:
+                            pass
+            asyncio.create_task(_persist())
+        except Exception:
+            pass
+    else:
+        await guard_estimator.update_guard_estimate(
+            flow,
+            exit_relay,
+            analysis_result.exit_match_score or 0.5,
+            db
+        )
+        await db.commit()
     
     response = {
         "success": True,
@@ -317,6 +392,141 @@ async def analyze_flow(
     return response
 
 
+class AnalyzeBatchRequest(BaseModel):
+    flow_ids: List[str]
+    defer_persist: bool = True
+    skip_side_channel: bool = True
+    concurrency: Optional[int] = None
+
+@router.post("/analyze-flows")
+async def analyze_flows(
+    req: AnalyzeBatchRequest,
+    db: AsyncSession = Depends(get_db)
+):
+    ids = list(set(req.flow_ids or []))
+    if not ids:
+        return {"success": False, "message": "No flow IDs provided", "results": []}
+    flows_result = await db.execute(select(Flow).where(Flow.id.in_(ids)))
+    flows = list(flows_result.scalars().all())
+    if not flows:
+        return {"success": False, "message": "No matching flows found", "results": []}
+    all_tor_flows_result = await db.execute(select(Flow).where(Flow.is_tor_predicted == True))
+    all_tor_flows = list(all_tor_flows_result.scalars().all())
+    tor_flows_dict_global = [{
+        'id': tf.id,
+        'src_ip': tf.src_ip,
+        'dst_ip': tf.dst_ip,
+        'is_tor_predicted': tf.is_tor_predicted,
+        'start_time': tf.start_time.isoformat() if tf.start_time else None,
+        'end_time': tf.end_time.isoformat() if tf.end_time else None,
+        'burst_count': tf.burst_count or 0,
+        'burst_duration': tf.burst_duration or 0.0,
+        'iat_mean': tf.iat_mean or 0.0,
+        'iat_std': tf.iat_std or 0.0,
+        'packet_count': tf.packet_count or 0
+    } for tf in all_tor_flows]
+    pcap_paths = {}
+    for f in flows:
+        try:
+            pcap_paths[f.id] = get_pcap_path_by_flow_id(f.id)
+        except Exception:
+            pcap_paths[f.id] = None
+    async def analyze_one(f: Flow):
+        if not f.is_tor_predicted:
+            return {"flow_id": f.id, "success": False, "message": "Not Tor"}
+        pcap_path = pcap_paths.get(f.id)
+        if (not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path):
+            try:
+                correlation_engine.initialize_side_channel_analyzer(pcap_path, tor_flows_dict_global)
+            except Exception:
+                pass
+        try:
+            ar = await correlation_engine.correlate_flow(
+                f,
+                pcap_path=(pcap_path if ((not req.skip_side_channel) and pcap_path and os.path.exists(pcap_path)) else None),
+                all_flows=all_tor_flows,
+                db=db
+            )
+        except Exception as e:
+            return {"flow_id": f.id, "success": False, "message": str(e)}
+        if not ar:
+            return {"flow_id": f.id, "success": False, "message": "No exit match"}
+        try:
+            er = await db.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
+            exit_relay = er.scalar_one_or_none()
+        except Exception:
+            exit_relay = None
+        if req.defer_persist and exit_relay:
+            try:
+                import asyncio
+                async def _persist():
+                    from database.connection import AsyncSessionLocal
+                    async with AsyncSessionLocal() as pdb:
+                        try:
+                            fres = await pdb.execute(select(Flow).where(Flow.id == f.id))
+                            pflow = fres.scalar_one_or_none()
+                            er = await pdb.execute(select(Relay).where(Relay.id == ar.exit_fingerprint))
+                            pexit = er.scalar_one_or_none()
+                            if pflow and pexit:
+                                await guard_estimator.update_guard_estimate(
+                                    pflow,
+                                    pexit,
+                                    ar.exit_match_score or 0.5,
+                                    pdb
+                                )
+                            await pdb.commit()
+                        except Exception:
+                            try:
+                                await pdb.rollback()
+                            except Exception:
+                                pass
+                asyncio.create_task(_persist())
+            except Exception:
+                pass
+        elif exit_relay:
+            try:
+                await guard_estimator.update_guard_estimate(
+                    f,
+                    exit_relay,
+                    ar.exit_match_score or 0.5,
+                    db
+                )
+            except Exception:
+                pass
+        return {
+            "flow_id": f.id,
+            "success": True,
+            "analysis_id": ar.id,
+            "exit_fingerprint": ar.exit_fingerprint,
+            "guard_fingerprint": ar.guard_fingerprint,
+            "middle_fingerprint": ar.middle_fingerprint,
+            "confidence": ar.path_confidence,
+            "exit_match_score": ar.exit_match_score
+        }
+    import asyncio as aio
+    max_workers = req.concurrency if isinstance(req.concurrency, int) and req.concurrency > 0 else None
+    if max_workers is None:
+        try:
+            import os as _os
+            cpu = _os.cpu_count() or 4
+            max_workers = max(4, min(12, cpu * 2))
+        except Exception:
+            max_workers = 6
+    sem = aio.Semaphore(max_workers)
+    async def wrapped(f):
+        async with sem:
+            return await analyze_one(f)
+    results = await aio.gather(*[wrapped(f) for f in flows], return_exceptions=False)
+    try:
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+    return {"success": True, "results": results}
+
+
 
 
 @router.get("/flows")
@@ -328,6 +538,21 @@ async def get_flows(
     request: Request = None
 ):
     """Get flows with pagination"""
+    # Total count (independent of pagination)
+    total_query = select(func.count(Flow.id))
+    if tor_only:
+        total_query = total_query.where(Flow.is_tor_predicted == True)
+    total_result = await db.execute(total_query)
+    total_count = total_result.scalar() or 0
+    
+    # Global Tor flow count (for dashboard)
+    try:
+        tor_count_result = await db.execute(select(func.count(Flow.id)).where(Flow.is_tor_predicted == True))
+        tor_count = tor_count_result.scalar() or 0
+    except Exception:
+        tor_count = 0
+    
+    # Page query
     query = select(Flow)
     
     if tor_only:
@@ -353,7 +578,11 @@ async def get_flows(
             }
             for f in flows
         ],
-        "total": len(flows)
+        # Backwards-compatible page size
+        "total": len(flows),
+        # Accurate total counts
+        "count": total_count,
+        "tor_count": tor_count
     }
     import json, hashlib
     raw = json.dumps(payload).encode("utf-8")
@@ -363,7 +592,7 @@ async def get_flows(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=60, stale-while-revalidate=120"
+    resp.headers["Cache-Control"] = f"public, max-age={settings.FLOWS_CACHE_TTL}, stale-while-revalidate={settings.FLOWS_CACHE_TTL * 2}"
     try:
         last_mod_dt = None
         for f in flows:
@@ -475,7 +704,7 @@ async def get_relays(
     if redis_client:
         try:
             import json
-            await redis_client.setex(cache_key, 300, json.dumps(response))
+            await redis_client.setex(cache_key, settings.RELAY_CACHE_TTL, json.dumps(response))
         except Exception:
             pass
     # Add HTTP caching headers
@@ -487,7 +716,7 @@ async def get_relays(
         return Response(status_code=304)
     resp = JSONResponse(content=response)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=300, stale-while-revalidate=120"
+    resp.headers["Cache-Control"] = f"public, max-age={settings.RELAY_CACHE_TTL}, stale-while-revalidate={max(120, settings.RELAY_CACHE_TTL // 3)}"
     try:
         last_mod_dt = None
         for r in relays:
@@ -672,8 +901,8 @@ async def get_relay_map(
     # Cache for 30 minutes (1800 seconds)
     if redis_client:
         try:
-            await redis_client.setex(cache_key, 1800, json.dumps(map_data))
-            print(f"Cached relay map with {len(relays)} relays for 30 minutes under key {cache_key}")
+            await redis_client.setex(cache_key, settings.MAP_CACHE_TTL, json.dumps(map_data))
+            print(f"Cached relay map with {len(relays)} relays for {settings.MAP_CACHE_TTL} seconds under key {cache_key}")
         except Exception as e:
             print(f"Error caching relay map: {e}")
             pass
@@ -695,7 +924,7 @@ async def get_relay_map(
         return Response(status_code=304)
     resp = JSONResponse(content=map_data)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=1800, stale-while-revalidate=600"
+    resp.headers["Cache-Control"] = f"public, max-age={settings.MAP_CACHE_TTL}, stale-while-revalidate={max(300, settings.MAP_CACHE_TTL // 3)}"
     if last_refresh:
         resp.headers["Last-Modified"] = last_refresh
     return resp
@@ -748,7 +977,7 @@ async def get_analysis_results(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=120, stale-while-revalidate=120"
+    resp.headers["Cache-Control"] = f"public, max-age={settings.ANALYSIS_CACHE_TTL}, stale-while-revalidate={settings.ANALYSIS_CACHE_TTL}"
     try:
         last_mod_dt = None
         for r in results:
@@ -791,11 +1020,78 @@ async def get_guard_estimates(
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
     resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "public, max-age=120, stale-while-revalidate=120"
+    resp.headers["Cache-Control"] = f"public, max-age={settings.GUARDS_CACHE_TTL}, stale-while-revalidate={settings.GUARDS_CACHE_TTL}"
     try:
         from sqlalchemy import select, func
         result = await db.execute(select(func.max(GuardEstimate.last_updated)))
         last_mod_dt = result.scalar()
+        if last_mod_dt:
+            resp.headers["Last-Modified"] = last_mod_dt.isoformat()
+    except Exception:
+        pass
+    return resp
+
+
+@router.get("/exit-estimates")
+async def get_exit_estimates(
+    limit: int = 10,
+    db: AsyncSession = Depends(get_db),
+    request: Request = None
+):
+    """Get top exit estimates aggregated from analysis results"""
+    from sqlalchemy import select, func
+    rows_result = await db.execute(
+        select(
+            AnalysisResult.exit_fingerprint,
+            func.count(AnalysisResult.id),
+            func.avg(func.coalesce(AnalysisResult.exit_match_score, AnalysisResult.path_confidence)),
+            func.avg(AnalysisResult.exit_match_score),
+            func.avg(AnalysisResult.path_confidence),
+            func.max(AnalysisResult.analysis_timestamp)
+        ).where(AnalysisResult.exit_fingerprint.isnot(None))
+        .group_by(AnalysisResult.exit_fingerprint)
+    )
+    rows = rows_result.all()
+    entries = []
+    for efp, cnt, avg_combined, avg_exit, avg_path, last_ts in rows:
+        score = float(avg_combined or 0.0)
+        relay_result = await db.execute(select(Relay).where(Relay.id == efp))
+        relay = relay_result.scalar_one_or_none()
+        if relay:
+            entries.append({
+                "fingerprint": relay.id,
+                "nickname": relay.nickname,
+                "ip_address": relay.ip_address,
+                "score": score,
+                "avg_exit_match": float(avg_exit or 0.0),
+                "avg_path_confidence": float(avg_path or 0.0),
+                "supporting_flows": int(cnt or 0),
+                "last_updated": last_ts.isoformat() if last_ts else None
+            })
+    entries.sort(key=lambda e: e["score"], reverse=True)
+    payload = {
+        "exits": entries[:limit]
+    }
+    import json, hashlib
+    raw = json.dumps(payload).encode("utf-8")
+    etag = hashlib.md5(raw).hexdigest()
+    inm = request.headers.get("if-none-match") if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = f"public, max-age={settings.EXITS_CACHE_TTL}, stale-while-revalidate={settings.EXITS_CACHE_TTL}"
+    try:
+        last_mod_dt = None
+        for e in entries:
+            if e["last_updated"]:
+                from datetime import datetime
+                try:
+                    dt = datetime.fromisoformat(e["last_updated"])
+                    if last_mod_dt is None or dt > last_mod_dt:
+                        last_mod_dt = dt
+                except Exception:
+                    pass
         if last_mod_dt:
             resp.headers["Last-Modified"] = last_mod_dt.isoformat()
     except Exception:
@@ -916,7 +1212,7 @@ async def reconstruct_path(
     except Exception:
         pass
     
-    return {
+    payload = {
         "flow_id": flow_id,
         "path": {
             "guard": relays.get(analysis.guard_fingerprint) if analysis.guard_fingerprint else None,
@@ -926,6 +1222,25 @@ async def reconstruct_path(
         "confidence": analysis.path_confidence,
         "reasoning": reasoning
     }
+    import json, hashlib
+    raw = json.dumps(payload).encode("utf-8")
+    etag = hashlib.md5(raw).hexdigest()
+    inm = None
+    try:
+        inm = request.headers.get("if-none-match") if request else None
+    except Exception:
+        pass
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers["ETag"] = etag
+    resp.headers["Cache-Control"] = f"public, max-age={settings.ANALYSIS_CACHE_TTL}, stale-while-revalidate={settings.ANALYSIS_CACHE_TTL}"
+    try:
+        if analysis.analysis_timestamp:
+            resp.headers["Last-Modified"] = analysis.analysis_timestamp.isoformat()
+    except Exception:
+        pass
+    return resp
 
 
 @router.get("/generate-report")
@@ -1269,6 +1584,57 @@ async def generate_tor_traffic():
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error generating Tor traffic: {str(e)}")
+
+@router.get("/system/status")
+async def get_system_status(request: Request = None):
+    try:
+        redis = await get_redis()
+        tor_refresh = {}
+        pcap = {}
+        if redis:
+            try:
+                rs = await redis.get("tor:refresh:status")
+                rp = await redis.get("tor:refresh:progress")
+                rm = await redis.get("tor:refresh:mode")
+                if rs:
+                    tor_refresh["status"] = rs
+                if rp:
+                    import json
+                    try:
+                        tor_refresh["progress"] = json.loads(rp)
+                    except Exception:
+                        tor_refresh["progress"] = {"raw": rp}
+                if rm:
+                    tor_refresh["mode"] = rm
+            except Exception:
+                pass
+            try:
+                pp = await redis.get("pcap:processing")
+                if pp:
+                    import json
+                    try:
+                        pcap = json.loads(pp)
+                    except Exception:
+                        pcap = {"raw": pp}
+            except Exception:
+                pass
+        payload = {
+            "tor_refresh": tor_refresh,
+            "pcap": pcap,
+            "server_time": datetime.utcnow().isoformat()
+        }
+        import json, hashlib
+        raw = json.dumps(payload).encode("utf-8")
+        etag = hashlib.md5(raw).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        resp = JSONResponse(content=payload)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=5, stale-while-revalidate=10"
+        return resp
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error getting system status: {str(e)}")
 
 
 @router.post("/auto-capture-and-analyze")
