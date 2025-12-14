@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import axios from 'axios'
 import * as d3 from 'd3'
 import './TorMap.css'
@@ -16,21 +16,42 @@ function TorMap() {
   const [selectedCountry, setSelectedCountry] = useState('')
   const [selectedTier, setSelectedTier] = useState('')
   const [countries, setCountries] = useState([])
-  const [maxNodes, setMaxNodes] = useState(200)
+  const [maxNodes, setMaxNodes] = useState(() => {
+    const v = Number(localStorage.getItem('tor_map_max_nodes'))
+    return Number.isFinite(v) && v > 0 ? v : 200
+  })
+  const [spacing, setSpacing] = useState(() => {
+    const v = Number(localStorage.getItem('tor_map_spacing'))
+    return Number.isFinite(v) && v > 0 ? v : 1.8
+  })
   // Layout knobs (not exposed in UI)
-  const [chargeStrength] = useState(-50)
+  const [chargeStrength] = useState(-100)
   const [showLabels, setShowLabels] = useState(false)
   const [totalCounts, setTotalCounts] = useState({ total: 0, guard: 0, exit: 0, middle: 0 })
   const cacheRef = useRef(new Map())
-  const CACHE_TTL_MS = 120000
+  const [fastMode, setFastMode] = useState(() => {
+    const v = localStorage.getItem('tor_map_fast_mode')
+    return v ? v === 'true' : false
+  })
+  const CACHE_TTL_MS = fastMode ? 300000 : 80000
   const etagRef = useRef(new Map())
+  const abortRef = useRef(null)
 
   useEffect(() => {
     const t = setTimeout(() => {
       fetchRelays()
     }, 250)
     return () => clearTimeout(t)
-  }, [selectedType, search, maxNodes, selectedCountry, selectedTier])
+  }, [selectedType, search, maxNodes, selectedCountry, selectedTier, fastMode])
+  useEffect(() => {
+    if (fastMode) {
+      setMaxNodes(m => {
+        const capped = Math.min(m, 250)
+        localStorage.setItem('tor_map_max_nodes', String(capped))
+        return capped
+      })
+    }
+  }, [fastMode])
 
   useEffect(() => {
     const loadCountries = async () => {
@@ -48,13 +69,17 @@ function TorMap() {
     if (relays.length > 0) {
       drawMap()
     }
-  }, [relays, showLabels])
+  }, [relays, showLabels, spacing])
 
   const fetchRelays = async () => {
+    if (abortRef.current) {
+      try { abortRef.current.abort() } catch {}
+    }
+    abortRef.current = new AbortController()
     setLoading(true)
     setIsRefreshing(true)
     try {
-      const cacheKey = JSON.stringify({ maxNodes, selectedType, q: (search || '').trim(), country: selectedCountry || '', tier: selectedTier || '' })
+      const cacheKey = JSON.stringify({ maxNodes, selectedType, q: (search || '').trim(), country: selectedCountry || '', tier: selectedTier || '', fast: fastMode })
       const now = Date.now()
       const cached = cacheRef.current.get(cacheKey)
       if (cached && (now - cached.timestamp) < CACHE_TTL_MS) {
@@ -77,6 +102,7 @@ function TorMap() {
         const mapResponse = await axios.get(`${API_BASE}/relays/map`, { 
           params,
           headers: et ? { 'If-None-Match': et.etag, 'If-Modified-Since': et.lastModified || '' } : undefined,
+          signal: abortRef.current.signal,
           validateStatus: (s) => (s >= 200 && s < 300) || s === 304
         })
         if (mapResponse.data) {
@@ -157,6 +183,7 @@ function TorMap() {
       const response = await axios.get(`${API_BASE}/relays`, { 
         params,
         headers: et2 ? { 'If-None-Match': et2.etag, 'If-Modified-Since': et2.lastModified || '' } : undefined,
+        signal: abortRef.current.signal,
         validateStatus: (s) => (s >= 200 && s < 300) || s === 304
       })
       const relayData = response.status === 304 
@@ -214,7 +241,7 @@ function TorMap() {
 
   const drawMap = () => {
     if (!svgRef.current) return
-    const large = relays.length > 400
+    const large = fastMode || relays.length > 400
 
     const container = svgRef.current.parentElement
     const width = container ? container.clientWidth : 1200
@@ -228,33 +255,39 @@ function TorMap() {
       .attr('width', width)
       .attr('height', height)
 
-    const g = svg.append('g')
+    const gRoot = svg.append('g')
+    const g = gRoot.append('g')
       .attr('transform', `translate(${margin.left},${margin.top})`)
 
     // Zoom & pan
     const zoom = d3.zoom()
       .scaleExtent([0.4, 5])
       .on('zoom', (event) => {
-        g.attr('transform', event.transform)
+        gRoot.attr('transform', event.transform)
       })
     svg.call(zoom)
 
     // Create force simulation (tuned for large graphs)
     const simulation = d3.forceSimulation(relays)
-      .alphaMin(0.03)
-      .alphaDecay(0.12)
-      .velocityDecay(0.5)
+      .alphaMin(fastMode ? 0.05 : 0.03)
+      .alphaDecay(fastMode ? 0.2 : 0.12)
+      .velocityDecay(fastMode ? 0.6 : 0.5)
       .force('charge', d3.forceManyBody().strength(large ? -30 : chargeStrength))
       .force('center', d3.forceCenter(width / 2, height / 2))
       .force('collision', d3.forceCollide().radius(d => {
         const base = Math.sqrt((d.bandwidth || 1000) / 1000) * 5.0
         const r = Math.max(7, Math.min(base, 30))
-        return (large ? r * 0.7 : r * 0.85)
+        return (large ? r * 0.85 * spacing : r * 1.05 * spacing)
       }))
       .force('x', d3.forceX(width / 2).strength(large ? 0.06 : 0.045))
       .force('y', d3.forceY(height / 2).strength(large ? 0.06 : 0.045))
     if (!large && links.length <= 800) {
       simulation.force('link', d3.forceLink(links).id(d => d.id).distance(24).strength(d => (d.confidence || 0.7) * 0.4))
+    }
+    if (fastMode) {
+      setTimeout(() => {
+        try { simulation.stop() } catch {}
+      }, 1800)
     }
 
     // Color scale
@@ -450,7 +483,26 @@ function TorMap() {
                   max="1000"
                   step="50"
                   value={maxNodes}
-                  onChange={(e) => setMaxNodes(Number(e.target.value))}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    setMaxNodes(v)
+                    localStorage.setItem('tor_map_max_nodes', String(v))
+                  }}
+                />
+              </label>
+              <label>
+                Spacing: {spacing.toFixed(2)}
+                <input
+                  type="range"
+                  min="0.8"
+                  max="2.0"
+                  step="0.05"
+                  value={spacing}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    setSpacing(v)
+                    localStorage.setItem('tor_map_spacing', String(v))
+                  }}
                 />
               </label>
             </div>
@@ -462,6 +514,18 @@ function TorMap() {
                   onChange={(e) => setShowLabels(e.target.checked)}
                 />
                 Show labels
+              </label>
+              <label className="checkbox inline" style={{ marginLeft: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={fastMode}
+                  onChange={(e) => {
+                    const v = e.target.checked
+                    setFastMode(v)
+                    localStorage.setItem('tor_map_fast_mode', String(v))
+                  }}
+                />
+                Fast mode
               </label>
               <button className="btn btn-primary" onClick={fetchRelays} disabled={isRefreshing}>
                 {isRefreshing ? 'Refreshing…' : 'Refresh'}
