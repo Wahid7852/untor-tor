@@ -207,6 +207,18 @@ function Dashboard() {
 
   const fetchStats = async () => {
     try {
+      const snapEt = statsEtagsRef.current.get('snapshot') || {}
+      const snapshotRes = await axios.get(`${API_BASE}/initial-snapshot`, { headers: snapEt.etag ? { 'If-None-Match': snapEt.etag } : undefined, validateStatus: s => (s >= 200 && s < 300) || s === 304 })
+      if (snapshotRes.status !== 304) {
+        const s = snapshotRes.data || {}
+        setStats({
+          total_flows: s.flows_total ?? 0,
+          tor_flows: s.tor_total ?? 0,
+          analysis_results: s.results_total ?? 0,
+          top_guards: Array.isArray(s.guards) ? s.guards.length : 0
+        })
+        statsEtagsRef.current.set('snapshot', { etag: snapshotRes.headers?.etag })
+      }
       const hFlows = statsEtagsRef.current.get('flows') || {}
       const hResults = statsEtagsRef.current.get('results') || {}
       const hGuards = statsEtagsRef.current.get('guards') || {}

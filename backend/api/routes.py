@@ -558,6 +558,43 @@ async def analysis_job_status(job_id: str):
         return state
     raise HTTPException(status_code=404, detail="Job not found")
 
+@router.get("/initial-snapshot")
+async def initial_snapshot(db: AsyncSession = Depends(get_db), request: Request = None):
+    try:
+        flows_total_result = await db.execute(select(func.count(Flow.id)))
+        flows_total = flows_total_result.scalar() or 0
+        tor_total_result = await db.execute(select(func.count(Flow.id)).where(Flow.is_tor_predicted == True))
+        tor_total = tor_total_result.scalar() or 0
+        results_total_result = await db.execute(select(func.count(AnalysisResult.id)))
+        results_total = results_total_result.scalar() or 0
+        guards_result = await db.execute(
+            select(GuardEstimate).order_by(GuardEstimate.confidence.desc()).limit(5)
+        )
+        guards = list(guards_result.scalars().all())
+        payload = {
+            "flows_total": int(flows_total),
+            "tor_total": int(tor_total),
+            "results_total": int(results_total),
+            "guards": [
+                {
+                    "guard_fingerprint": g.guard_fingerprint,
+                    "confidence": float(g.confidence or g.posterior_probability or 0.0)
+                } for g in guards
+            ]
+        }
+        import json, hashlib
+        raw = json.dumps(payload).encode("utf-8")
+        etag = hashlib.md5(raw).hexdigest()
+        inm = request.headers.get("if-none-match") if request else None
+        if inm and inm == etag:
+            return Response(status_code=304)
+        resp = JSONResponse(content=payload)
+        resp.headers["ETag"] = etag
+        resp.headers["Cache-Control"] = "public, max-age=10, stale-while-revalidate=30"
+        return resp
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
 @router.post("/relays/map/refresh")
 async def refresh_map_async():
     try:
