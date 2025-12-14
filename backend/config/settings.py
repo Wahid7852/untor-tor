@@ -51,7 +51,7 @@ class Settings(BaseSettings):
     # Correlation settings
     DTW_WINDOW_SIZE: int = 10
     MIN_CORRELATION_SCORE: float = 0.3
-    MAX_CANDIDATE_EXITS: int = 50
+    MAX_CANDIDATE_EXITS: int = 30
     
     # Path reconstruction
     MAX_CIRCUIT_PATHS: int = 1000
@@ -70,7 +70,12 @@ class Settings(BaseSettings):
     # Cache TTL
     CONSENSUS_CACHE_TTL: int = 3600
     RELAY_CACHE_TTL: int = 1800
-    
+    FLOWS_CACHE_TTL: int = 60
+    ANALYSIS_CACHE_TTL: int = 120
+    GUARDS_CACHE_TTL: int = 120
+    MAP_CACHE_TTL: int = 1800
+    EXITS_CACHE_TTL: int = 120
+
     class Config:
         env_file = ".env"
         case_sensitive = True
