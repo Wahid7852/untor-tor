@@ -31,6 +31,8 @@ guard_estimator = GuardEstimator()
 report_generator = ReportGenerator()
 tor_collector = TorCollector()
 
+_system_state = {"pcap": None, "tor_refresh": None, "server_time": None}
+
 
 @router.post("/upload-pcap")
 async def upload_pcap(
@@ -83,6 +85,13 @@ async def upload_pcap(
                 }))
             except Exception:
                 pass
+        else:
+            _system_state["pcap"] = {
+                "status": "processing",
+                "file_id": file_id,
+                "filename": file.filename,
+                "started_at": datetime.utcnow().isoformat()
+            }
         flow_ids = await flow_processor.process_pcap(file_path, db_session=db)
         
         flows = []
@@ -236,6 +245,14 @@ async def upload_pcap(
                 }))
             except Exception:
                 pass
+        else:
+            _system_state["pcap"] = {
+                "status": "done",
+                "file_id": file_id,
+                "flows_extracted": len(flow_ids),
+                "tor_flows_detected": detected_count,
+                "finished_at": datetime.utcnow().isoformat()
+            }
         return {
             "file_id": file_id,
             "flows_extracted": len(flow_ids),
@@ -254,6 +271,13 @@ async def upload_pcap(
                     "message": str(e),
                     "finished_at": datetime.utcnow().isoformat()
                 }))
+            else:
+                _system_state["pcap"] = {
+                    "status": "error",
+                    "file_id": file_id,
+                    "message": str(e),
+                    "finished_at": datetime.utcnow().isoformat()
+                }
         except Exception:
             pass
         raise HTTPException(status_code=500, detail=f"Error processing PCAP: {str(e)}")
@@ -1618,6 +1642,9 @@ async def get_system_status(request: Request = None):
                         pcap = {"raw": pp}
             except Exception:
                 pass
+        else:
+            if _system_state.get("pcap"):
+                pcap = _system_state["pcap"]
         payload = {
             "tor_refresh": tor_refresh,
             "pcap": pcap,

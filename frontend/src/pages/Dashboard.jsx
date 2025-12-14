@@ -251,6 +251,16 @@ function Dashboard() {
 
     setUploading(true)
     setUploadResult(null)
+    try {
+      setSystemStatus(prev => ({
+        ...(prev || {}),
+        pcap: {
+          status: 'processing',
+          filename: file.name,
+          started_at: new Date().toISOString()
+        }
+      }))
+    } catch {}
 
     const formData = new FormData()
     formData.append('file', file)
@@ -275,6 +285,18 @@ function Dashboard() {
         success: true,
         message: `Uploaded successfully! Extracted ${response.data.flows_extracted} flows, detected ${response.data.tor_flows_detected} Tor flows.`
       })
+      try {
+        setSystemStatus(prev => ({
+          ...(prev || {}),
+          pcap: {
+            status: 'done',
+            file_id: response.data.file_id,
+            flows_extracted: response.data.flows_extracted,
+            tor_flows_detected: response.data.tor_flows_detected,
+            finished_at: new Date().toISOString()
+          }
+        }))
+      } catch {}
 
       fetchStats()
     } catch (error) {
@@ -282,8 +304,21 @@ function Dashboard() {
         success: false,
         message: error.response?.data?.detail || 'Upload failed'
       })
+      try {
+        setSystemStatus(prev => ({
+          ...(prev || {}),
+          pcap: {
+            status: 'error',
+            message: error.response?.data?.detail || error.message || 'Upload failed',
+            finished_at: new Date().toISOString()
+          }
+        }))
+      } catch {}
     } finally {
       setUploading(false)
+      try {
+        fetchSystemStatus()
+      } catch {}
     }
   }
 
