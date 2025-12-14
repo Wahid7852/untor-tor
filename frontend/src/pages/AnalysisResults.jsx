@@ -22,6 +22,7 @@ function AnalysisResults() {
   const [Recharts, setRecharts] = useState(null)
   const [chartsReady, setChartsReady] = useState(false)
   const etagRef = useRef(new Map())
+  const pathSectionRef = useRef(null)
   const copyToClipboard = async (text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -39,6 +40,11 @@ function AnalysisResults() {
       import('recharts').then(mod => setRecharts(mod)).catch(() => {})
     }
   }, [chartsReady, Recharts])
+  useEffect(() => {
+    if (selectedResult && pathSectionRef.current) {
+      pathSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }
+  }, [selectedResult])
 
   const fetchData = async () => {
     setLoading(true)
@@ -284,25 +290,27 @@ function AnalysisResults() {
           </button>
         </div>
 
-        <div className="card">
-          <h2>Top Guard Estimates</h2>
-          {chartsReady && Recharts ? (
-            <Recharts.ResponsiveContainer width="100%" height={300}>
-              <Recharts.BarChart data={guardProbData}>
-                <Recharts.CartesianGrid strokeDasharray="3 3" />
-                <Recharts.XAxis dataKey="name" />
-                <Recharts.YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
-                <Recharts.Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
-                <Recharts.Legend />
-                <Recharts.Bar dataKey="probability" fill="#3498db" name="Probability %" />
-              </Recharts.BarChart>
-            </Recharts.ResponsiveContainer>
-          ) : (
-            <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
-              Preparing chart…
-            </div>
-          )}
-        </div>
+        {guards.length > 0 && (
+          <div className="card">
+            <h2>Top Guard Estimates</h2>
+            {chartsReady && Recharts ? (
+              <Recharts.ResponsiveContainer width="100%" height={300}>
+                <Recharts.BarChart data={guardProbData}>
+                  <Recharts.CartesianGrid strokeDasharray="3 3" />
+                  <Recharts.XAxis dataKey="name" />
+                  <Recharts.YAxis tickFormatter={(v) => `${v.toFixed(2)}%`} />
+                  <Recharts.Tooltip formatter={(value) => `${Number(value).toFixed(2)}%`} />
+                  <Recharts.Legend />
+                  <Recharts.Bar dataKey="probability" fill="#3498db" name="Probability %" />
+                </Recharts.BarChart>
+              </Recharts.ResponsiveContainer>
+            ) : (
+              <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#666' }}>
+                Preparing chart…
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="card">
           <h2>Confidence Evolution</h2>
@@ -448,7 +456,7 @@ function AnalysisResults() {
         </div>
 
         {(pathLoading || selectedResult) && (
-          <div className="card">
+          <div className="card" ref={pathSectionRef}>
             <h2>Reconstructed Path</h2>
             {pathLoading && <div className="loading">Loading path...</div>}
             {pathError && (
