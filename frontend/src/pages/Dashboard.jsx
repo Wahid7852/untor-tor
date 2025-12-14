@@ -22,6 +22,7 @@ function Dashboard() {
   const [chartsReady, setChartsReady] = useState(false)
   const statsEtagsRef = useRef(new Map())
   const [Recharts, setRecharts] = useState(null)
+  const [systemStatus, setSystemStatus] = useState(null)
 
   useEffect(() => {
     fetchStats()
@@ -48,6 +49,21 @@ function Dashboard() {
       import('recharts').then(mod => setRecharts(mod)).catch(() => {})
     }
   }, [chartsReady, Recharts])
+  
+  const fetchSystemStatus = async () => {
+    try {
+      const response = await axios.get(`${API_BASE}/system/status`, { validateStatus: s => (s >= 200 && s < 300) || s === 304 })
+      if (response.status !== 304) {
+        setSystemStatus(response.data)
+      }
+    } catch (e) {}
+  }
+  
+  useEffect(() => {
+    fetchSystemStatus()
+    const interval = setInterval(fetchSystemStatus, 3000)
+    return () => clearInterval(interval)
+  }, [])
   
   const fetchInterfaces = async () => {
     try {
@@ -201,8 +217,8 @@ function Dashboard() {
       ])
 
       const newStats = {
-        total_flows: flowsRes.status === 304 ? (stats?.total_flows || 0) : (flowsRes.data.total || 0),
-        tor_flows: flowsRes.status === 304 ? (stats?.tor_flows || 0) : (flowsRes.data.flows.filter(f => f.is_tor).length),
+        total_flows: flowsRes.status === 304 ? (stats?.total_flows || 0) : (flowsRes.data.count ?? flowsRes.data.total ?? 0),
+        tor_flows: flowsRes.status === 304 ? (stats?.tor_flows || 0) : (flowsRes.data.tor_count ?? (flowsRes.data.flows.filter(f => f.is_tor).length)),
         analysis_results: resultsRes.status === 304 ? (stats?.analysis_results || 0) : (resultsRes.data.total || 0),
         top_guards: guardsRes.status === 304 ? (stats?.top_guards || 0) : (guardsRes.data.guards.length || 0)
       }
@@ -312,6 +328,47 @@ function Dashboard() {
               {uploadResult.message}
             </div>
           )}
+        </div>
+
+        <div className="card">
+          <h2>Background Activity</h2>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div style={{ padding: '10px', border: '1px solid #eee', borderRadius: 6 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>Tor Data Refresh</div>
+              {systemStatus?.tor_refresh?.status === 'running' ? (
+                <div style={{ color: '#555' }}>
+                  <div>Mode: {systemStatus?.tor_refresh?.mode || 'auto'}</div>
+                  <div>Phase: {systemStatus?.tor_refresh?.progress?.phase || 'fetch'}</div>
+                  <div>Progress: {systemStatus?.tor_refresh?.progress?.percent || 0}%</div>
+                </div>
+              ) : (
+                <div style={{ color: '#777' }}>Idle</div>
+              )}
+            </div>
+            <div style={{ padding: '10px', border: '1px solid #eee', borderRadius: 6 }}>
+              <div style={{ fontWeight: 600, marginBottom: 6 }}>PCAP Processing</div>
+              {systemStatus?.pcap?.status === 'processing' ? (
+                <div style={{ color: '#555' }}>
+                  <div>File: {systemStatus?.pcap?.filename || systemStatus?.pcap?.file_id}</div>
+                  <div>Started: {systemStatus?.pcap?.started_at}</div>
+                  <div>Status: Processing</div>
+                </div>
+              ) : systemStatus?.pcap?.status === 'done' ? (
+                <div style={{ color: '#2d7' }}>
+                  <div>Flows: {systemStatus?.pcap?.flows_extracted || 0}</div>
+                  <div>Tor Flows: {systemStatus?.pcap?.tor_flows_detected || 0}</div>
+                  <div>Completed: {systemStatus?.pcap?.finished_at}</div>
+                </div>
+              ) : systemStatus?.pcap?.status === 'error' ? (
+                <div style={{ color: '#c33' }}>
+                  <div>Error: {systemStatus?.pcap?.message || 'Unknown error'}</div>
+                  <div>Time: {systemStatus?.pcap?.finished_at}</div>
+                </div>
+              ) : (
+                <div style={{ color: '#777' }}>Idle</div>
+              )}
+            </div>
+          </div>
         </div>
 
         <div className="card">
@@ -492,7 +549,7 @@ function Dashboard() {
               <Recharts.BarChart data={chartData}>
                 <Recharts.CartesianGrid strokeDasharray="3 3" />
                 <Recharts.XAxis dataKey="name" />
-                <Recharts.YAxis />
+                <Recharts.YAxis allowDecimals={false} domain={[0, 'dataMax + 2']} />
                 <Recharts.Tooltip />
                 <Recharts.Legend />
                 <Recharts.Bar dataKey="value" fill="#3498db" />
