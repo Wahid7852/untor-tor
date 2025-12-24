@@ -105,3 +105,6 @@ backend/workers/__pycache__/
 backend/services/__pycache__/
 backend/api/__pycache__/
 backend/database/__pycache__/
+
+# GeoIP (MaxMind)
+geoip/*.mmdb

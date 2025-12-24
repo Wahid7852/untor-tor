@@ -76,14 +76,10 @@ This system analyzes network traffic (PCAP files) to:
 └── README.md
 ```
 
-## Quick Links
+## Setup Notes
 
-- **[Tor Detection Guide](TOR_DETECTION_GUIDE.md)** - Troubleshooting Tor flow detection
-- **[Quick Start: Tor Detection](QUICK_START_TOR_DETECTION.md)** - Fast guide for detecting Tor flows
-- **[Live Capture Guide](LIVE_CAPTURE_GUIDE.md)** - Automatic Tor traffic capture
-- **[Migration Guide](MIGRATION_GUIDE.md)** - Database migration instructions
-- **[Upload Size Config](UPLOAD_SIZE_CONFIG.md)** - Configure file upload limits
-- **[Project Organization](PROJECT_ORGANIZATION.md)** - Project structure and cleanup
+- Backend setup notes: `backend/README_SETUP.md`
+- Supabase setup: `backend/SUPABASE_SETUP.md`
 
 ## Setup Instructions
 
@@ -93,8 +89,6 @@ This system analyzes network traffic (PCAP files) to:
 - Node.js 16+
 - **Database**: PostgreSQL 12+ (local) OR Supabase (cloud) ⭐ Recommended
 - **Cache**: Redis 6+ (local) OR Upstash/Redis Cloud (cloud) ⭐ Recommended
-
-> **💡 Windows Users**: Use cloud setup! See [QUICK_START_WINDOWS.md](./QUICK_START_WINDOWS.md) for 5-minute setup.
 
 ### Backend Setup
 
@@ -165,6 +159,20 @@ This system analyzes network traffic (PCAP files) to:
 
 The API will be available at `http://localhost:8000`
 
+### GeoIP (Optional)
+
+The backend can enrich IPs using MaxMind GeoLite2 databases. These files are large and license-bound, so `geoip/*.mmdb` is ignored by Git.
+
+1. Create a MaxMind account and download:
+   - GeoLite2 City (`GeoLite2-City.mmdb`)
+   - GeoLite2 ASN (`GeoLite2-ASN.mmdb`)
+2. Place them in `./geoip/`.
+3. Set in `backend/.env` (paths can be absolute or relative to repo root):
+   ```bash
+   GEOIP_ASN_DB_PATH=geoip/GeoLite2-ASN.mmdb
+   GEOIP_CITY_DB_PATH=geoip/GeoLite2-City.mmdb
+   ```
+
 ### Frontend Setup
 
 1. **Install dependencies:**
@@ -178,7 +186,7 @@ npm install
 npm run dev
 ```
 
-The frontend will be available at `http://localhost:3000`
+The frontend will be available at `http://localhost:5173`
 
 ### Quick Run (Windows/Linux)
 
