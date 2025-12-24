@@ -354,7 +354,15 @@ function Dashboard() {
   return (
     <div className="dashboard">
       <div className="container">
-        <h1>Dashboard</h1>
+        <div className="dashboard-header">
+          <h1>Dashboard</h1>
+          <img
+            className="dashboard-badge"
+            src="/tn-police-badge.png"
+            alt="Tamil Nadu Police"
+            loading="lazy"
+          />
+        </div>
 
         <div className="card">
           <h2>Upload PCAP File</h2>

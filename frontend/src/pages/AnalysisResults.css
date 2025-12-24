@@ -160,3 +160,247 @@
   background: var(--card-bg);
   z-index: 2;
 }
+
+.recon-graph {
+  position: relative;
+  overflow-x: auto;
+  padding: 12px 6px 6px;
+}
+
+.recon-graph-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.recon-graph-lines line {
+  stroke: var(--border-color);
+  stroke-width: 1;
+  opacity: 0.75;
+}
+
+.recon-graph-lines line.best {
+  stroke: var(--primary);
+  stroke-width: 3;
+  opacity: 0.95;
+}
+
+.recon-graph-levels {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 760px;
+}
+
+.recon-level {
+  display: flex;
+  justify-content: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  position: relative;
+  z-index: 1;
+}
+
+.recon-node {
+  min-width: 200px;
+  max-width: 260px;
+  background: linear-gradient(180deg, var(--card-bg), var(--card-subtle));
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  box-shadow: 0 8px 16px rgba(0,0,0,0.10);
+  text-align: left;
+}
+
+.recon-node-title {
+  padding: 8px 12px;
+  font-weight: 800;
+  color: var(--heading);
+  border-bottom: 1px solid var(--border-color);
+  font-size: 13px;
+}
+
+.recon-node-body {
+  padding: 10px 12px;
+  font-size: 12px;
+}
+
+.recon-node-name {
+  font-weight: 700;
+  color: var(--heading);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recon-node-id {
+  margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "Courier New", monospace;
+  color: #666;
+}
+
+.recon-node-meta {
+  margin-top: 6px;
+  color: #666;
+}
+
+.recon-node.guard { border-left: 4px solid var(--primary); }
+.recon-node.middle { border-left: 4px solid var(--success); }
+.recon-node.exit { border-left: 4px solid var(--accent); }
+
+.recon-node.best {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.recon-graph-footer {
+  margin-top: 10px;
+  color: #666;
+  text-align: center;
+  position: relative;
+  z-index: 1;
+}
+
+.ip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.ip-card {
+  background: linear-gradient(180deg, var(--card-bg), var(--card-subtle));
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 12px;
+  box-shadow: 0 8px 16px rgba(0,0,0,0.08);
+}
+
+.ip-card-title {
+  font-weight: 800;
+  color: var(--heading);
+  margin-bottom: 2px;
+}
+
+.ip-card-sub {
+  color: #666;
+  font-size: 12px;
+  margin-bottom: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ip-card-row {
+  display: grid;
+  grid-template-columns: 88px 1fr;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.ip-card-k {
+  color: #666;
+  font-size: 12px;
+}
+
+.ip-card-v {
+  color: var(--text);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ip-card-note {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border-color);
+  color: #666;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.mc-wrap {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  background: var(--card-bg);
+}
+
+.mc-title {
+  font-weight: 800;
+  color: var(--heading);
+}
+
+.mc-subtitle {
+  margin-top: 4px;
+  color: #666;
+  font-size: 12px;
+}
+
+.mc-grid {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.mc-col-title {
+  font-weight: 700;
+  color: var(--heading);
+  margin-bottom: 8px;
+}
+
+.mc-list {
+  display: grid;
+  gap: 8px;
+}
+
+.mc-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--card-subtle);
+}
+
+.mc-name {
+  font-weight: 700;
+  color: var(--heading);
+  font-size: 13px;
+}
+
+.mc-meta {
+  margin-top: 2px;
+  color: #666;
+  font-size: 11px;
+  max-width: 440px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-score {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  font-weight: 800;
+  color: var(--heading);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.mc-subscore {
+  font-weight: 700;
+  color: #666;
+  font-size: 11px;
+}
+
+.mc-empty {
+  color: #666;
+  font-size: 12px;
+  padding: 6px 2px;
+}

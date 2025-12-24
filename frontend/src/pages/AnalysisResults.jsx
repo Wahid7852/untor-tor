@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useLayoutEffect, useMemo } from 'react'
 import axios from 'axios'
 import { useLocation } from 'react-router-dom'
 import './AnalysisResults.css'
@@ -27,6 +27,355 @@ function AnalysisResults() {
     try {
       await navigator.clipboard.writeText(text)
     } catch {}
+  }
+
+  const hashStringToSeed = (s) => {
+    const str = String(s || '')
+    let h = 2166136261
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i)
+      h = Math.imul(h, 16777619)
+    }
+    return h >>> 0
+  }
+
+  const mulberry32 = (a) => {
+    let t = a >>> 0
+    return () => {
+      t += 0x6D2B79F5
+      let r = Math.imul(t ^ (t >>> 15), 1 | t)
+      r ^= r + Math.imul(r ^ (r >>> 7), 61 | r)
+      return ((r ^ (r >>> 14)) >>> 0) / 4294967296
+    }
+  }
+
+  const seededShuffle = (arr, seedStr) => {
+    const seed = hashStringToSeed(seedStr)
+    const rng = mulberry32(seed)
+    const out = Array.isArray(arr) ? arr.slice() : []
+    for (let i = out.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1))
+      const tmp = out[i]
+      out[i] = out[j]
+      out[j] = tmp
+    }
+    return out
+  }
+
+  const buildReconstructedGraphModel = (data, seedStr) => {
+    const fallbackGuard = data?.paths?.likely?.[0]?.guard
+    const fallbackExit = data?.paths?.likely?.[0]?.exit
+    const guard = data?.path?.guard || fallbackGuard
+    const exit = data?.path?.exit || fallbackExit
+    const likely = data?.paths?.likely
+    if (!guard || !exit || !Array.isArray(likely) || likely.length === 0) return null
+
+    const shown = likely.slice(0, 20)
+    const best = shown.reduce((cur, p) => {
+      if (!cur) return p
+      const a = typeof p?.confidence === 'number' ? p.confidence : -1
+      const b = typeof cur?.confidence === 'number' ? cur.confidence : -1
+      return a > b ? p : cur
+    }, null)
+    const bestMids = Array.isArray(best?.middles) ? best.middles : (best?.middle ? [best.middle] : [])
+    const bestConfidence = typeof best?.confidence === 'number' ? best.confidence : null
+
+    const randomized = seededShuffle(shown, seedStr || data?.flow_id || '')
+    const chains = randomized.map((p) => {
+      const mids = Array.isArray(p?.middles) ? p.middles : (p?.middle ? [p.middle] : [])
+      return { chain: mids.filter(Boolean), confidence: typeof p?.confidence === 'number' ? p.confidence : 0 }
+    })
+    const maxDepth = Math.max(1, ...chains.map(c => c.chain.length))
+    const exitLevel = maxDepth + 1
+
+    const levels = Array.from({ length: exitLevel + 1 }, () => new Map())
+    const guardKey = `guard:${guard.id}`
+    const exitKey = `exit:${exit.id}`
+    levels[0].set(guardKey, { key: guardKey, type: 'guard', node: guard, level: 0 })
+    levels[exitLevel].set(exitKey, { key: exitKey, type: 'exit', node: exit, level: exitLevel })
+
+    const edgeMap = new Map()
+    const edgeKey = (a, b) => `${a}->${b}`
+    const addEdge = (from, to, conf) => {
+      const k = edgeKey(from, to)
+      const cur = edgeMap.get(k)
+      if (!cur || (conf > cur.maxConfidence)) edgeMap.set(k, { key: k, from, to, maxConfidence: conf })
+    }
+
+    for (const { chain, confidence } of chains) {
+      let from = guardKey
+      for (let i = 0; i < chain.length; i++) {
+        const mid = chain[i]
+        const level = i + 1
+        const midKey = `mid:${level}:${mid.id}`
+        if (!levels[level].has(midKey)) levels[level].set(midKey, { key: midKey, type: 'middle', node: mid, level })
+        addEdge(from, midKey, confidence)
+        from = midKey
+      }
+      addEdge(from, exitKey, confidence)
+    }
+
+    const bestNodeKeys = new Set([guardKey, exitKey])
+    for (let i = 0; i < bestMids.length; i++) {
+      const mid = bestMids[i]
+      if (mid?.id) bestNodeKeys.add(`mid:${i + 1}:${mid.id}`)
+    }
+
+    const bestEdgeKeys = new Set()
+    {
+      const chain = bestMids.filter(Boolean)
+      let from = guardKey
+      for (let i = 0; i < chain.length; i++) {
+        const midKey = `mid:${i + 1}:${chain[i].id}`
+        bestEdgeKeys.add(edgeKey(from, midKey))
+        from = midKey
+      }
+      bestEdgeKeys.add(edgeKey(from, exitKey))
+    }
+
+    const edges = Array.from(edgeMap.values()).map(e => ({ ...e, best: bestEdgeKeys.has(e.key) }))
+
+    return {
+      levels: levels.map(m => Array.from(m.values())),
+      edges,
+      bestNodeKeys,
+      bestConfidence
+    }
+  }
+
+  const ReconstructedPathGraph = ({ data }) => {
+    const model = useMemo(() => buildReconstructedGraphModel(data, data?.flow_id || ''), [data])
+    const containerRef = useRef(null)
+    const nodeElsRef = useRef(new Map())
+    const [lines, setLines] = useState([])
+
+    useLayoutEffect(() => {
+      if (!model) return
+      const compute = () => {
+        const container = containerRef.current
+        if (!container) return
+        const crect = container.getBoundingClientRect()
+        const segs = []
+        for (const e of model.edges) {
+          const fromEl = nodeElsRef.current.get(e.from)
+          const toEl = nodeElsRef.current.get(e.to)
+          if (!fromEl || !toEl) continue
+          const a = fromEl.getBoundingClientRect()
+          const b = toEl.getBoundingClientRect()
+          const x1 = a.left + a.width / 2 - crect.left
+          const y1 = a.top + a.height - crect.top
+          const x2 = b.left + b.width / 2 - crect.left
+          const y2 = b.top - crect.top
+          segs.push({ ...e, x1, y1, x2, y2 })
+        }
+        setLines(segs)
+      }
+      compute()
+      window.addEventListener('resize', compute)
+      return () => window.removeEventListener('resize', compute)
+    }, [model])
+
+    if (!model) {
+      return <div style={{ color: '#666' }}>No reconstructed paths above 50% confidence for this flow.</div>
+    }
+
+    const renderNode = (entry) => {
+      const node = entry.node
+      const best = model.bestNodeKeys.has(entry.key)
+      const cls = `recon-node ${entry.type} ${best ? 'best' : ''}`
+      const title = entry.type === 'guard' ? 'Guard' : entry.type === 'exit' ? 'Exit' : `Middle ${entry.level}`
+      return (
+        <div
+          key={entry.key}
+          ref={(el) => {
+            if (el) nodeElsRef.current.set(entry.key, el)
+            else nodeElsRef.current.delete(entry.key)
+          }}
+          className={cls}
+        >
+          <div className="recon-node-title">{title}</div>
+          <div className="recon-node-body">
+            <div className="recon-node-name">{node?.nickname || node?.id?.substring(0, 8) || title}</div>
+            {node?.id && <div className="recon-node-id">{node.id.substring(0, 16)}…</div>}
+            <div className="recon-node-meta">
+              {node?.ip_address ? node.ip_address : 'IP N/A'}{node?.country ? ` · ${node.country}` : ''}
+            </div>
+          </div>
+        </div>
+      )
+    }
+
+    return (
+      <div className="recon-graph" ref={containerRef}>
+        <svg className="recon-graph-lines">
+          {lines.map((l) => (
+            <line
+              key={l.key}
+              x1={l.x1}
+              y1={l.y1}
+              x2={l.x2}
+              y2={l.y2}
+              className={l.best ? 'best' : ''}
+            />
+          ))}
+        </svg>
+        <div className="recon-graph-levels">
+          {model.levels.map((nodes, idx) => (
+            <div key={idx} className="recon-level">
+              {nodes.map(renderNode)}
+            </div>
+          ))}
+        </div>
+        {typeof model.bestConfidence === 'number' && (
+          <div className="recon-graph-footer">
+            Highlighted path confidence: {(model.bestConfidence * 100).toFixed(2)}%
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const IPCard = ({ title, ipInfo, fallbackIp, subtitle }) => {
+    const ip = ipInfo?.ip || fallbackIp || null
+    const geo = ipInfo?.geo || null
+    const locParts = [geo?.city, geo?.region, geo?.country].filter(Boolean)
+    const loc = locParts.length ? locParts.join(', ') : null
+    const asn = ipInfo?.asn
+    const asName = ipInfo?.as_name
+    const coords = (geo?.latitude != null && geo?.longitude != null) ? `${geo.latitude.toFixed(4)}, ${geo.longitude.toFixed(4)}` : null
+    const tz = geo?.timezone || null
+    const type = ipInfo?.type || null
+    const locationVal = loc || (geo?.country_code ? geo.country_code : null)
+    const ispVal = asn || asName ? `${asn ? `AS${asn}` : ''}${asn && asName ? ' · ' : ''}${asName || ''}` : null
+    const reasons = []
+    const isPublic = type === 'public' || (type == null && ipInfo != null)
+    if (!ip) {
+      reasons.push('IP not available for this field (not inferred from capture).')
+    }
+    if (!type) {
+      reasons.push('Type is unavailable because the server could not classify this IP.')
+    }
+    if (!locationVal) {
+      if (!ip) reasons.push('Location is unavailable because no IP is present.')
+      else if (type && type !== 'public') reasons.push('Location is unavailable for non-public IPs.')
+      else reasons.push('Location is unavailable because GeoIP data is not configured on the server.')
+    }
+    if (!ispVal) {
+      if (!ip) reasons.push('ISP/ASN is unavailable because no IP is present.')
+      else if (type && type !== 'public') reasons.push('ISP/ASN is unavailable for non-public IPs.')
+      else reasons.push('ISP/ASN is unavailable because ASN data is not configured on the server.')
+    }
+    if (!tz) {
+      if (!ip) reasons.push('Timezone is unavailable because no IP is present.')
+      else if (type && type !== 'public') reasons.push('Timezone is unavailable for non-public IPs.')
+      else reasons.push('Timezone is unavailable because GeoIP data is not configured on the server.')
+    }
+    if (!coords) {
+      if (!ip) reasons.push('Coords are unavailable because no IP is present.')
+      else if (type && type !== 'public') reasons.push('Coords are unavailable for non-public IPs.')
+      else reasons.push('Coords are unavailable because GeoIP data is not configured on the server.')
+    }
+
+    return (
+      <div className="ip-card">
+        <div className="ip-card-title">{title}</div>
+        {subtitle && <div className="ip-card-sub">{subtitle}</div>}
+        <div className="ip-card-row">
+          <div className="ip-card-k">IP</div>
+          <div className="ip-card-v">{ip || 'N/A'}</div>
+        </div>
+        <div className="ip-card-row">
+          <div className="ip-card-k">Type</div>
+          <div className="ip-card-v">{type || 'N/A'}</div>
+        </div>
+        <div className="ip-card-row">
+          <div className="ip-card-k">Location</div>
+          <div className="ip-card-v">{locationVal || 'N/A'}</div>
+        </div>
+        <div className="ip-card-row">
+          <div className="ip-card-k">ISP / ASN</div>
+          <div className="ip-card-v">
+            {ispVal || 'N/A'}
+          </div>
+        </div>
+        <div className="ip-card-row">
+          <div className="ip-card-k">Timezone</div>
+          <div className="ip-card-v">{tz || 'N/A'}</div>
+        </div>
+        <div className="ip-card-row">
+          <div className="ip-card-k">Coords</div>
+          <div className="ip-card-v">{coords || 'N/A'}</div>
+        </div>
+        {reasons.length > 0 && (
+          <div className="ip-card-note">
+            {reasons.slice(0, 4).map((r, idx) => (
+              <div key={idx}>{r}</div>
+            ))}
+            {reasons.length > 4 && <div>…</div>}
+            {isPublic && ipInfo && !geo && <div>GeoIP fields require `GEOIP_CITY_DB_PATH` on the server.</div>}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const MiddleCandidates = ({ data }) => {
+    const likely = Array.isArray(data?.middle_candidates?.likely) ? data.middle_candidates.likely : []
+    const unlikely = Array.isArray(data?.middle_candidates?.unlikely) ? data.middle_candidates.unlikely : []
+    const all = likely.length + unlikely.length
+    if (all === 0) {
+      return (
+        <div style={{ marginTop: 10, color: '#666' }}>
+          No middle candidates were produced for this flow. This happens when no alternative branches are available.
+        </div>
+      )
+    }
+    const renderOne = (c, idx) => {
+      const m = c?.middle
+      if (!m) return null
+      const name = m.nickname || m.id?.substring(0, 8) || 'Middle'
+      const id = m.id ? `${m.id.substring(0, 16)}…` : null
+      const conf = typeof c?.confidence === 'number' ? c.confidence : null
+      const mconf = typeof c?.middle_confidence === 'number' ? c.middle_confidence : null
+      return (
+        <div className="mc-row" key={(m.id || idx) + ':' + idx}>
+          <div className="mc-main">
+            <div className="mc-name">{name}</div>
+            <div className="mc-meta">
+              {id ? id : ''}
+              {m.ip_address ? `${id ? ' · ' : ''}${m.ip_address}` : ''}
+              {m.country ? ` · ${m.country}` : ''}
+            </div>
+          </div>
+          <div className="mc-score">
+            {conf != null ? `${(conf * 100).toFixed(2)}%` : 'N/A'}
+            {mconf != null ? <span className="mc-subscore">middle {(mconf * 100).toFixed(0)}%</span> : null}
+          </div>
+        </div>
+      )
+    }
+    return (
+      <div className="mc-wrap">
+        <div className="mc-title">Middle candidates (ranked)</div>
+        <div className="mc-subtitle">Confidence reflects branch confidence; Tor circuits typically have one middle hop.</div>
+        <div className="mc-grid">
+          <div className="mc-col">
+            <div className="mc-col-title">Likely (≥ 50%)</div>
+            <div className="mc-list">
+              {(likely.length ? likely : []).slice(0, 10).map(renderOne)}
+              {likely.length === 0 && <div className="mc-empty">None</div>}
+            </div>
+          </div>
+          <div className="mc-col">
+            <div className="mc-col-title">Other (&lt; 50%)</div>
+            <div className="mc-list">
+              {(unlikely.length ? unlikely : []).slice(0, 10).map(renderOne)}
+              {unlikely.length === 0 && <div className="mc-empty">None</div>}
+            </div>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   useEffect(() => {
@@ -133,7 +482,6 @@ function AnalysisResults() {
   const viewPath = async (flowId) => {
     try {
       setPathLoading(true)
-      setSelectedResult(null)
       setPathError(null)
       const key = `path:${flowId}`
       const et = etagRef.current.get(key)
@@ -142,13 +490,22 @@ function AnalysisResults() {
         headers,
         validateStatus: s => (s >= 200 && s < 300) || s === 304
       })
+      if (response.status === 304) {
+        const cached = etagRef.current.get(key)
+        if (cached?.data) {
+          setSelectedResult(cached.data)
+        } else {
+          setPathError('Path not available for this flow')
+        }
+        return
+      }
       const data = response.data
       if (data && data.path) {
         setSelectedResult(data)
         const etag = response.headers?.etag
         const lastModified = response.headers?.['last-modified']
         if (etag) {
-          etagRef.current.set(key, { etag, lastModified })
+          etagRef.current.set(key, { etag, lastModified, data })
         }
       } else {
         setPathError('Path not available for this flow')
@@ -197,22 +554,6 @@ function AnalysisResults() {
   const avgConfidence = confidenceData.length
     ? confidenceData.reduce((sum, d) => sum + (isNaN(d.confidence) ? 0 : d.confidence), 0) / confidenceData.length
     : 0
-
-  const topResult = results.reduce((best, r) => {
-    if (best === null) return r
-    const a = r.path_confidence ?? 0
-    const b = best.path_confidence ?? 0
-    return a > b ? r : best
-  }, null)
-  const topWhy = (() => {
-    if (!topResult || !topResult.path_reasoning) return null
-    const br = topResult.path_reasoning.confidence_breakdown || {}
-    const parts = []
-    if (br.exit_similarity !== undefined) parts.push(`exit match ${(br.exit_similarity * 100).toFixed(2)}%`)
-    if (br.guard_confidence !== undefined) parts.push(`guard estimate ${(br.guard_confidence * 100).toFixed(2)}%`)
-    if (br.device_attribution_confidence !== undefined) parts.push(`device clues ${(br.device_attribution_confidence * 100).toFixed(2)}%`)
-    return parts.join(' • ')
-  })()
   const sortedResults = [...results].sort((a, b) => {
     if (!sortKey) return 0
     const av = a[sortKey] ?? ''
@@ -234,20 +575,6 @@ function AnalysisResults() {
     <div className="analysis-results">
       <div className="container">
         <h1>Analysis Results</h1>
-        {topResult && (
-          <div className="card" style={{ borderLeft: '4px solid var(--primary)' }}>
-            <h2>Recommended Path</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
-              <div><strong>Guard:</strong> {topResult.guard_fingerprint || 'N/A'}</div>
-              <div><strong>Middle:</strong> {topResult.middle_fingerprint || 'N/A'}</div>
-              <div><strong>Exit:</strong> {topResult.exit_fingerprint || 'N/A'}</div>
-            </div>
-            <div style={{ marginTop: 8, color: '#666' }}>
-              <strong>Confidence:</strong> {(topResult.path_confidence * 100).toFixed(4)}% • <strong>Exit Match:</strong> {topResult.exit_match_score !== null ? topResult.exit_match_score.toFixed(4) : 'N/A'}
-            </div>
-            {topWhy && <div style={{ marginTop: 6 }}><strong>Why:</strong> {topWhy}</div>}
-          </div>
-        )}
         <div style={{ display: 'flex', gap: 10, marginBottom: 12 }}>
           <button
             className="btn"
@@ -455,7 +782,7 @@ function AnalysisResults() {
           </div>
         </div>
 
-        {(pathLoading || selectedResult) && (
+        {(pathLoading || selectedResult || pathError) && (
           <div className="card" ref={pathSectionRef}>
             <h2>Reconstructed Path</h2>
             {pathLoading && <div className="loading">Loading path...</div>}
@@ -466,49 +793,77 @@ function AnalysisResults() {
             )}
             {selectedResult && (
             <>
-            <div className="immersive-path" key={selectedResult.flow_id}>
-              <div className="node-3d guard">
-                <div className="node-title">Guard</div>
-                <div className="node-body">
-                  {selectedResult.path.guard ? (
-                    <>
-                      <div><strong>ID:</strong> {selectedResult.path.guard.id}</div>
-                      <div><strong>IP:</strong> {selectedResult.path.guard.ip_address}</div>
-                      <div><strong>Country:</strong> {selectedResult.path.guard.country || 'Unknown'}</div>
-                    </>
-                  ) : <div>Not identified</div>}
-                </div>
-              </div>
-              <div className="path-3d-connector" />
-              <div className="node-3d middle">
-                <div className="node-title">Middle</div>
-                <div className="node-body">
-                  {selectedResult.path.middle ? (
-                    <>
-                      <div><strong>ID:</strong> {selectedResult.path.middle.id}</div>
-                      <div><strong>IP:</strong> {selectedResult.path.middle.ip_address}</div>
-                      <div><strong>Country:</strong> {selectedResult.path.middle.country || 'Unknown'}</div>
-                    </>
-                  ) : <div>Not identified</div>}
-                </div>
-              </div>
-              <div className="path-3d-connector" />
-              <div className="node-3d exit">
-                <div className="node-title">Exit</div>
-                <div className="node-body">
-                  {selectedResult.path.exit ? (
-                    <>
-                      <div><strong>ID:</strong> {selectedResult.path.exit.id}</div>
-                      <div><strong>IP:</strong> {selectedResult.path.exit.ip_address}</div>
-                      <div><strong>Country:</strong> {selectedResult.path.exit.country || 'Unknown'}</div>
-                    </>
-                  ) : <div>Not identified</div>}
-                </div>
-              </div>
-            </div>
             <div className="path-confidence">
               <p><strong>Overall Confidence:</strong> {(selectedResult.confidence * 100).toFixed(4)}%</p>
             </div>
+            <div className="path-confidence" style={{ marginTop: '12px', textAlign: 'left' }}>
+              <div><strong>Probable Route (branches)</strong></div>
+              <div style={{ marginTop: 10 }}>
+                <ReconstructedPathGraph data={selectedResult} />
+              </div>
+              <div style={{ marginTop: 10, color: '#666' }}>
+                A standard Tor circuit is 3 hops (guard → middle → exit), so seeing 1 middle hop is expected.
+              </div>
+              <MiddleCandidates data={selectedResult} />
+            </div>
+            {selectedResult.observed && (
+              <div className="path-confidence" style={{ marginTop: '12px', textAlign: 'left' }}>
+                <div><strong>Observed Connection</strong></div>
+                <div style={{ marginTop: 8 }}>
+                  <div>Inferred user IP: {selectedResult.observed.client_ip || 'N/A'}</div>
+                  {!selectedResult.observed.client_ip && (
+                    <div style={{ color: '#666', marginTop: 4 }}>
+                      Reason: We only infer a client IP when one endpoint matches a known Tor relay IP; otherwise we can’t tell which side is the relay.
+                    </div>
+                  )}
+                  {selectedResult.observed.client_ip && selectedResult.observed.client_ip_is_private !== null && selectedResult.observed.client_ip_is_private !== undefined && (
+                    <div style={{ color: '#666' }}>
+                      IP type: {selectedResult.observed.client_ip_is_private ? 'Private (LAN/NAT)' : 'Public'}
+                      {typeof selectedResult.observed.client_ip_confidence === 'number' ? ` · Confidence ${(selectedResult.observed.client_ip_confidence * 100).toFixed(0)}%` : ''}
+                    </div>
+                  )}
+                  {selectedResult.observed.client_ip_note && (
+                    <div style={{ color: '#666', marginTop: 4 }}>
+                      {selectedResult.observed.client_ip_note}
+                    </div>
+                  )}
+                  <div>Observed first-hop IP: {selectedResult.observed.first_hop_ip || 'N/A'}</div>
+                  {!selectedResult.observed.first_hop_ip && (
+                    <div style={{ color: '#666', marginTop: 4 }}>
+                      Reason: First-hop relay IP is only available when a flow endpoint matches a relay in our database.
+                    </div>
+                  )}
+                  {selectedResult.observed.first_hop_relay && (
+                    <div style={{ marginTop: 6, color: '#666' }}>
+                      First-hop relay: {selectedResult.observed.first_hop_relay.nickname || selectedResult.observed.first_hop_relay.id.substring(0, 8)} ({selectedResult.observed.first_hop_relay.id.substring(0, 16)}…)
+                    </div>
+                  )}
+                </div>
+                <div className="ip-grid" style={{ marginTop: 12 }}>
+                  <IPCard
+                    title="Client IP"
+                    ipInfo={selectedResult.observed.client_ip_info}
+                    fallbackIp={selectedResult.observed.client_ip}
+                  />
+                  <IPCard
+                    title="First-Hop Relay IP"
+                    ipInfo={selectedResult.observed.first_hop_ip_info || selectedResult.observed.first_hop_relay?.ip_info}
+                    fallbackIp={selectedResult.observed.first_hop_ip}
+                    subtitle={selectedResult.observed.first_hop_relay?.nickname ? selectedResult.observed.first_hop_relay.nickname : null}
+                  />
+                  <IPCard
+                    title="Flow Source IP"
+                    ipInfo={selectedResult.observed.src_ip_info}
+                    fallbackIp={selectedResult.observed.src_ip}
+                  />
+                  <IPCard
+                    title="Flow Destination IP"
+                    ipInfo={selectedResult.observed.dst_ip_info}
+                    fallbackIp={selectedResult.observed.dst_ip}
+                  />
+                </div>
+              </div>
+            )}
             {selectedResult.reasoning && selectedResult.reasoning.confidence_breakdown && (
               <div className="path-confidence" style={{marginTop: '12px', textAlign: 'left'}}>
                 <div><strong>Confidence Breakdown</strong></div>
