@@ -52,13 +52,19 @@ class FlowFeatures:
 
 class PCAPProcessor:
 
-    def __init__(self, geoip_db_path: Optional[str]=None):
-        self.geoip_reader = None
-        if geoip_db_path:
+    def __init__(self, geoip_asn_db_path: Optional[str]=None, geoip_city_db_path: Optional[str]=None):
+        self.geoip_asn_reader = None
+        self.geoip_city_reader = None
+        if geoip_asn_db_path:
             try:
-                self.geoip_reader = geoip2.database.Reader(geoip_db_path)
-            except:
-                pass
+                self.geoip_asn_reader = geoip2.database.Reader(geoip_asn_db_path)
+            except Exception:
+                self.geoip_asn_reader = None
+        if geoip_city_db_path:
+            try:
+                self.geoip_city_reader = geoip2.database.Reader(geoip_city_db_path)
+            except Exception:
+                self.geoip_city_reader = None
 
     def extract_flows(self, pcap_path: str) -> List[FlowFeatures]:
         flows_dict = defaultdict(list)
@@ -169,11 +175,11 @@ class PCAPProcessor:
         arp_mac = arp_table.get(first_packet.src_ip) or arp_table.get(first_packet.dst_ip)
         asn = None
         as_name = None
-        if self.geoip_reader:
+        if self.geoip_asn_reader:
             try:
-                response = self.geoip_reader.asn(first_packet.dst_ip)
+                response = self.geoip_asn_reader.asn(first_packet.dst_ip)
                 asn = response.autonomous_system_number
                 as_name = response.autonomous_system_organization
-            except:
+            except Exception:
                 pass
         return FlowFeatures(src_ip=first_packet.src_ip, dst_ip=first_packet.dst_ip, src_port=first_packet.src_port, dst_port=first_packet.dst_port, protocol=first_packet.protocol, start_time=start_time, end_time=end_time, duration=duration, packet_count=packet_count, byte_count=byte_count, iat_mean=iat_mean, iat_std=iat_std, iat_min=iat_min, iat_max=iat_max, burst_count=burst_count, burst_duration=burst_duration, throughput_mean=throughput_mean, throughput_peak=throughput_peak, tcp_timestamp_mean=tcp_timestamp_mean, tcp_timestamp_std=tcp_timestamp_std, tcp_window_mean=tcp_window_mean, entropy_score=entropy_score, arp_mac=arp_mac, asn=asn, as_name=as_name)

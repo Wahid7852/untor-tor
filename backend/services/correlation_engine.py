@@ -104,12 +104,12 @@ class CorrelationEngine:
                 pass
         return exits
 
-    async def find_matching_exit(self, flow: Flow, db: AsyncSession, fast_mode: bool=False) -> Optional[Tuple[Relay, float]]:
+    async def find_matching_exit(self, flow: Flow, db: AsyncSession, fast_mode: bool=False) -> Optional[Tuple[Relay, float, float]]:
         from sqlalchemy import select
         ip_match_result = await db.execute(select(Relay).where(Relay.ip_address == flow.dst_ip, Relay.is_exit == True, Relay.is_valid == True))
         ip_match = ip_match_result.scalar_one_or_none()
         if ip_match:
-            return (ip_match, 0.99)
+            return (ip_match, 0.99, 0.0)
         active_exits = await self.tor_collector.get_active_exits(flow.start_time, flow.end_time)
         if not active_exits:
             active_exits = await self._get_cached_all_exits(db)
@@ -123,11 +123,11 @@ class CorrelationEngine:
             any_exit_result = await db.execute(select(Relay).where(Relay.is_exit == True).limit(1))
             any_exit = any_exit_result.scalar_one_or_none()
             if any_exit:
-                return (any_exit, 0.3)
+                return (any_exit, 0.3, 0.0)
             any_relay_result = await db.execute(select(Relay).limit(1))
             any_relay = any_relay_result.scalar_one_or_none()
             if any_relay:
-                return (any_relay, 0.1)
+                return (any_relay, 0.1, 0.0)
             return None
         if len(active_exits) > (settings.FAST_MAX_CANDIDATE_EXITS if fast_mode else settings.MAX_CANDIDATE_EXITS):
             active_exits = sorted(active_exits, key=lambda r: r.bandwidth or 0, reverse=True)[:settings.FAST_MAX_CANDIDATE_EXITS if fast_mode else settings.MAX_CANDIDATE_EXITS]
@@ -147,18 +147,30 @@ class CorrelationEngine:
                 best_score = score
                 best_match = exit_relay
         if best_match:
-            all_ds = [d for _, d in distances]
-            min_d = min(all_ds) if all_ds else best_score
-            max_d = max(all_ds) if all_ds else best_score + 1.0
-            denom = max_d - min_d if max_d - min_d > 1e-06 else 1.0
-            similarity = max(0.0, 1.0 - (best_score - min_d) / denom)
+            if len(distances) < 2:
+                return (best_match, 0.2, float(best_score))
+            all_ds = np.asarray([d for _, d in distances], dtype=float)
+            spread = float(np.std(all_ds))
+            if not np.isfinite(spread) or spread < 1e-06:
+                similarity = 0.2
+            else:
+                tau = max(spread * 2.0, float(np.median(all_ds)) * 0.05, 1e-03)
+                deltas = (all_ds - float(best_score)) / tau
+                weights = np.exp(-np.clip(deltas, 0.0, 50.0))
+                denom = float(np.sum(weights)) if weights.size else 1.0
+                similarity = float(weights.max() / denom) if denom > 0 else 0.2
+            try:
+                similarity = float(similarity) ** 0.7
+            except Exception:
+                similarity = float(similarity)
             min_score = max(0.1, settings.MIN_CORRELATION_SCORE * 0.5)
+            similarity = float(min(0.99, max(0.0, similarity)))
             if similarity >= min_score:
-                return (best_match, similarity)
-            return (best_match, max(0.2, similarity))
+                return (best_match, similarity, float(best_score))
+            return (best_match, max(0.2, similarity), float(best_score))
         if active_exits:
             best_bandwidth = max(active_exits, key=lambda r: r.bandwidth or 0)
-            return (best_bandwidth, 0.2)
+            return (best_bandwidth, 0.2, 0.0)
         return None
 
     async def correlate_flow(self, flow: Flow, pcap_path: Optional[str]=None, all_flows: Optional[List[Flow]]=None, db: Optional[AsyncSession]=None, fast_mode: bool=False) -> Optional[AnalysisResult]:
@@ -180,20 +192,20 @@ class CorrelationEngine:
             fallback_result = await db.execute(select(Relay).where(Relay.is_exit == True, Relay.is_valid == True).order_by(Relay.bandwidth.desc()).limit(1))
             fallback_exit = fallback_result.scalar_one_or_none()
             if fallback_exit:
-                exit_match = (fallback_exit, 0.2)
+                exit_match = (fallback_exit, 0.2, 0.0)
             else:
                 any_exit_result = await db.execute(select(Relay).where(Relay.is_exit == True).limit(1))
                 any_exit = any_exit_result.scalar_one_or_none()
                 if any_exit:
-                    exit_match = (any_exit, 0.1)
+                    exit_match = (any_exit, 0.1, 0.0)
                 else:
                     any_relay_result = await db.execute(select(Relay).limit(1))
                     any_relay = any_relay_result.scalar_one_or_none()
                     if any_relay:
-                        exit_match = (any_relay, 0.1)
+                        exit_match = (any_relay, 0.1, 0.0)
                     else:
                         return None
-        exit_relay, exit_score = exit_match
+        exit_relay, exit_score, exit_distance = exit_match
         path_result = await self.reconstruct_path(flow, exit_relay, exit_score, db, fast_mode=fast_mode)
         device_attribution_confidence = None
         side_channel_correlation = None
@@ -238,7 +250,7 @@ class CorrelationEngine:
         path_reasoning = make_json_serializable(path_result.get('reasoning', {}))
         alternative_paths = make_json_serializable(path_result.get('alternatives', []))
         side_channel_correlation_clean = make_json_serializable(side_channel_correlation) if side_channel_correlation else None
-        result = AnalysisResult(flow_id=flow.id, exit_fingerprint=exit_relay.id, exit_match_score=float(exit_score), guard_fingerprint=path_result.get('guard'), middle_fingerprint=path_result.get('middle'), path_confidence=float(path_result.get('confidence', exit_score)), guard_confidence=float(path_result.get('guard_confidence', 0.0)), dtw_distance=float(exit_score), timing_correlation=float(exit_score), path_reasoning=path_reasoning, alternative_paths=alternative_paths, device_attribution_confidence=float(device_attribution_confidence) if device_attribution_confidence is not None else None, side_channel_correlation=side_channel_correlation_clean)
+        result = AnalysisResult(flow_id=flow.id, exit_fingerprint=exit_relay.id, exit_match_score=float(exit_score), guard_fingerprint=path_result.get('guard'), middle_fingerprint=path_result.get('middle'), path_confidence=float(path_result.get('confidence', exit_score)), guard_confidence=float(path_result.get('guard_confidence', 0.0)), dtw_distance=float(exit_distance), timing_correlation=float(exit_score), path_reasoning=path_reasoning, alternative_paths=alternative_paths, device_attribution_confidence=float(device_attribution_confidence) if device_attribution_confidence is not None else None, side_channel_correlation=side_channel_correlation_clean)
         db.add(result)
         if commit:
             await db.commit()
@@ -288,6 +300,19 @@ class CorrelationEngine:
         import random
         ge = GuardEstimator()
 
+        def parse_family(relay: Relay) -> set:
+            try:
+                fam = relay.family
+                if not fam:
+                    return set()
+                if isinstance(fam, str):
+                    fam = json.loads(fam)
+                if isinstance(fam, list):
+                    return {str(x) for x in fam if x}
+            except Exception:
+                return set()
+            return set()
+
         async def get_guards(db):
             result = await db.execute(select(Relay).where(Relay.is_guard == True, Relay.is_valid == True).limit(100))
             return list(result.scalars().all())
@@ -310,12 +335,87 @@ class CorrelationEngine:
             guard_probs = [w / guard_total for w in guard_weights] if guard_total > 0 else [1.0 / len(guards)] * len(guards)
             selected_guard = np.random.choice(guards, p=guard_probs)
             guard_confidence = selected_guard.bandwidth / max(guard_weights) if guard_weights else 0.5
-        middle_weights = [m.bandwidth or 1000 for m in middles if m.id != selected_guard.id and m.id != exit_relay.id]
-        middle_candidates = [m for m in middles if m.id != selected_guard.id and m.id != exit_relay.id]
-        if middle_weights and middle_candidates:
-            mt = sum(middle_weights)
-            middle_probs = [w / mt for w in middle_weights]
-            selected_middle = np.random.choice(middle_candidates, p=middle_probs)
-        else:
-            selected_middle = random.choice(middles)
-        return {'guard': selected_guard.id, 'middle': selected_middle.id, 'confidence': exit_score * 0.85 + guard_confidence * 0.15, 'guard_confidence': guard_confidence, 'reasoning': {'exit_selection': 'DTW timing correlation', 'guard_selection': 'Monte Carlo routing probability' if guard_prob_map else 'Bandwidth-weighted selection', 'middle_selection': 'Bandwidth-weighted selection'}, 'alternatives': []}
+        guard_family = parse_family(selected_guard)
+        exit_family = parse_family(exit_relay)
+        usable_middles = []
+        for m in middles:
+            if (m.id == selected_guard.id) or (m.id == exit_relay.id):
+                continue
+            if m.id in guard_family or m.id in exit_family:
+                continue
+            m_family = parse_family(m)
+            if selected_guard.id in m_family or exit_relay.id in m_family:
+                continue
+            usable_middles.append(m)
+        if not usable_middles:
+            usable_middles = [m for m in middles if m.id != selected_guard.id and m.id != exit_relay.id]
+
+        middle_bandwidths = [float(m.bandwidth or 0) for m in usable_middles]
+        max_bw = max(middle_bandwidths) if middle_bandwidths else 1.0
+        alternatives = []
+        max_depth = int(getattr(settings, 'MAX_MIDDLE_HOPS', 3) or 3)
+        max_depth = max(1, min(4, max_depth))
+        top_k = int(getattr(settings, 'MAX_MIDDLE_POOL', 30) or 30)
+        top_k = max(10, min(100, top_k))
+        pool = sorted(usable_middles, key=lambda m: (m.bandwidth or 0), reverse=True)[: min(top_k, len(usable_middles))]
+
+        strength_map = {}
+        for m in pool:
+            strength_map[m.id] = float(m.bandwidth or 0) / max_bw if max_bw > 0 else 0.0
+
+        def add_chain(chain_ids: List[str]):
+            if not chain_ids:
+                return
+            chain_strengths = [strength_map.get(mid, 0.0) for mid in chain_ids]
+            chain_strength = float(np.mean(chain_strengths)) if chain_strengths else 0.0
+            chain_strength *= float(0.92 ** (len(chain_ids) - 1))
+            conf = float(exit_score) * 0.6 + float(guard_confidence) * 0.25 + chain_strength * 0.15
+            alternatives.append({
+                'guard': selected_guard.id,
+                'exit': exit_relay.id,
+                'middle': chain_ids[0],
+                'middles': chain_ids,
+                'confidence': conf,
+                'middle_confidence': chain_strength
+            })
+
+        for m in pool:
+            add_chain([m.id])
+
+        if max_depth >= 2 and len(pool) >= 2:
+            for i in range(min(len(pool), 25)):
+                for j in range(i + 1, min(len(pool), 25)):
+                    add_chain([pool[i].id, pool[j].id])
+                    if len(alternatives) >= max(150, int(getattr(settings, 'MAX_MIDDLE_CANDIDATES', 50)) * 3):
+                        break
+                if len(alternatives) >= max(150, int(getattr(settings, 'MAX_MIDDLE_CANDIDATES', 50)) * 3):
+                    break
+
+        if max_depth >= 3 and len(pool) >= 3:
+            ids = [m.id for m in pool[:25]]
+            for _ in range(200):
+                chain = random.sample(ids, k=3)
+                add_chain(chain)
+                if len(alternatives) >= max(200, int(getattr(settings, 'MAX_MIDDLE_CANDIDATES', 50)) * 4):
+                    break
+
+        alternatives.sort(key=lambda a: a.get('confidence', 0.0), reverse=True)
+        alternatives = alternatives[:max(1, int(getattr(settings, 'MAX_MIDDLE_CANDIDATES', 50)))]
+        selected_middle = None
+        selected_middle_strength = 0.0
+        if alternatives:
+            selected_middle_id = alternatives[0].get('middle')
+            selected_middle_strength = float(alternatives[0].get('middle_confidence') or 0.0)
+            if selected_middle_id:
+                selected_middle = next((m for m in usable_middles if m.id == selected_middle_id), None)
+        if selected_middle is None:
+            selected_middle = random.choice(usable_middles)
+            try:
+                selected_middle_strength = float(selected_middle.bandwidth or 0.0) / max_bw if max_bw > 0 else 0.0
+            except Exception:
+                selected_middle_strength = 0.0
+
+        overall_confidence = float(exit_score) * 0.7 + float(guard_confidence) * 0.2 + float(selected_middle_strength) * 0.1
+        if (flow.packet_count or 0) < 100:
+            overall_confidence *= 0.9
+        return {'guard': selected_guard.id, 'middle': selected_middle.id, 'confidence': float(min(1.0, max(0.0, overall_confidence))), 'guard_confidence': guard_confidence, 'reasoning': {'exit_selection': 'DTW timing correlation', 'guard_selection': 'Monte Carlo routing probability' if guard_prob_map else 'Bandwidth-weighted selection', 'middle_selection': 'Family-aware, bandwidth-ranked candidates'}, 'alternatives': alternatives}

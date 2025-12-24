@@ -3,11 +3,15 @@ from database.models import Flow
 from database.connection import AsyncSessionLocal
 from typing import List
 import asyncio
+from config.settings import settings
 
 class FlowProcessor:
 
     def __init__(self):
-        self.pcap_processor = PCAPProcessor()
+        self.pcap_processor = PCAPProcessor(
+            geoip_asn_db_path=getattr(settings, 'GEOIP_ASN_DB_PATH', '') or None,
+            geoip_city_db_path=getattr(settings, 'GEOIP_CITY_DB_PATH', '') or None
+        )
 
     async def process_pcap(self, pcap_path: str, db_session=None) -> List[str]:
         flows = await asyncio.to_thread(self.pcap_processor.extract_flows, pcap_path)

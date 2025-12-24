@@ -3,10 +3,12 @@ import asyncio
 from datetime import datetime, timezone
 from typing import List, Dict, Optional
 import json
+import logging
 from config.settings import settings
 from database.models import Relay
 from sqlalchemy.ext.asyncio import AsyncSession
 import database.connection as dbconn
+logger = logging.getLogger(__name__)
 
 class TorCollector:
     CACHE_KEY_LAST_REFRESH = 'tor:relays:last_refresh'
@@ -75,17 +77,20 @@ class TorCollector:
             ip_list = list(relay_ips)[:10000]
             await redis.setex(self.CACHE_KEY_RELAY_IPS, settings.RELAY_CACHE_TTL * 2, json.dumps(ip_list))
         except Exception as e:
-            print(f'Warning: Failed to update cache: {e}')
+            logger.warning('Failed to update cache: %s', e)
 
     async def collect_all(self, force: bool=False):
         if self.refresh_lock.locked():
-            print('Refresh already in progress, skipping duplicate request.')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Refresh already in progress, skipping duplicate request.')
             return
         async with self.refresh_lock:
             if not await self.is_refresh_needed(force=force):
-                print('Relay data is fresh, skipping refresh. Use force=True to refresh anyway.')
+                if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                    logger.info('Relay data is fresh, skipping refresh.')
                 return
-            print('Starting Tor data collection...')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Starting Tor data collection...')
             redis = await self._get_redis()
             if redis:
                 try:
@@ -97,9 +102,13 @@ class TorCollector:
                 TorCollector.set_refresh_status('running')
                 TorCollector.set_refresh_progress(0, 'fetch')
             try:
-                relay_count = await asyncio.wait_for(self.collect_onionoo(), timeout=600)
+                store_timeout = int(getattr(settings, 'TOR_COLLECT_STORE_TIMEOUT', 1800) or 0)
+                overall_timeout = 600
+                if store_timeout > 0:
+                    overall_timeout = max(overall_timeout, store_timeout + 180)
+                relay_count = await asyncio.wait_for(self.collect_onionoo(), timeout=overall_timeout)
             except asyncio.TimeoutError:
-                print('ERROR: Tor data collection timed out (5 minutes).')
+                logger.error('Tor data collection timed out.')
                 if redis:
                     try:
                         await redis.set('tor:refresh:status', 'error')
@@ -109,6 +118,21 @@ class TorCollector:
                 else:
                     TorCollector.set_refresh_status('error')
                     TorCollector.set_refresh_progress(0, 'error', 'Timed out fetching Tor data')
+                return
+            except Exception as e:
+                if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                    logger.exception('Tor data collection failed: %s', e)
+                else:
+                    logger.error('Tor data collection failed: %s', e)
+                if redis:
+                    try:
+                        await redis.set('tor:refresh:status', 'error')
+                        await redis.set('tor:refresh:progress', json.dumps({'percent': 0, 'phase': 'error', 'message': 'Tor refresh failed'}))
+                    except Exception:
+                        pass
+                else:
+                    TorCollector.set_refresh_status('error')
+                    TorCollector.set_refresh_progress(0, 'error', 'Tor refresh failed')
                 return
             if relay_count and relay_count > 0:
                 async with dbconn.AsyncSessionLocal() as db:
@@ -125,7 +149,8 @@ class TorCollector:
             else:
                 TorCollector.set_refresh_progress(100, 'store')
                 TorCollector.set_refresh_status('complete')
-            print('Tor data collection complete')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Tor data collection complete')
 
     async def collect_onionoo(self) -> int:
         try:
@@ -134,7 +159,8 @@ class TorCollector:
             for attempt in range(1, attempts + 1):
                 try:
                     async with aiohttp.ClientSession(timeout=timeout) as session:
-                        print(f'Fetching relay data from {self.onionoo_url}/details... (attempt {attempt}/{attempts})')
+                        if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                            logger.info('Fetching relay data from %s/details... (attempt %s/%s)', self.onionoo_url, attempt, attempts)
                         headers = {'Accept-Encoding': 'gzip, deflate'}
                         redis = await self._get_redis()
                         if redis:
@@ -156,7 +182,6 @@ class TorCollector:
                                         pass
                                 else:
                                     TorCollector.set_refresh_progress(10, 'fetch', 'Downloading relay data...')
-                                print('Received response, parsing JSON...')
                                 data = await response.json()
                                 if redis:
                                     try:
@@ -176,9 +201,8 @@ class TorCollector:
                                     except Exception:
                                         pass
                                 relays = data.get('relays', [])
-                                print(f'Fetched {len(relays)} relays from Onionoo details endpoint')
                                 if not relays:
-                                    print('Warning: No relays returned from Onionoo API')
+                                    logger.warning('No relays returned from Onionoo API')
                                     return 0
                                 if redis:
                                     try:
@@ -187,12 +211,15 @@ class TorCollector:
                                         pass
                                 else:
                                     TorCollector.set_refresh_progress(30, 'store', f'Storing {len(relays)} relays in database...')
-                                print(f'Storing {len(relays)} relays in database...')
                                 async with dbconn.AsyncSessionLocal() as db:
                                     try:
-                                        stored_count = await asyncio.wait_for(self._store_relays(db, relays), timeout=240)
+                                        store_timeout = int(getattr(settings, 'TOR_COLLECT_STORE_TIMEOUT', 1800) or 0)
+                                        if store_timeout > 0:
+                                            stored_count = await asyncio.wait_for(self._store_relays(db, relays), timeout=store_timeout)
+                                        else:
+                                            stored_count = await self._store_relays(db, relays)
                                     except asyncio.TimeoutError:
-                                        print('ERROR: Storing relays timed out after 4 minutes.')
+                                        logger.error('Storing relays timed out.')
                                         if redis:
                                             try:
                                                 await redis.set('tor:refresh:status', 'error')
@@ -203,16 +230,8 @@ class TorCollector:
                                             TorCollector.set_refresh_status('error')
                                             TorCollector.set_refresh_progress(50, 'error', 'Timed out storing relays')
                                         raise
-                                    try:
-                                        await db.commit()
-                                    except Exception as commit_error:
-                                        from sqlalchemy.exc import PendingRollbackError
-                                        if isinstance(commit_error, PendingRollbackError):
-                                            try:
-                                                await db.rollback()
-                                            except:
-                                                pass
-                                    print(f'Successfully stored {stored_count} relays in database')
+                                    if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                                        logger.info('Successfully stored %s relays in database', stored_count)
                                     return stored_count
                             elif response.status == 304:
                                 async with dbconn.AsyncSessionLocal() as db:
@@ -223,7 +242,7 @@ class TorCollector:
                                 error_text = await response.text()
                                 raise Exception(f'Onionoo API returned status {response.status}: {error_text}')
                 except asyncio.TimeoutError:
-                    print(f'Attempt {attempt} timed out while fetching Onionoo data.')
+                    logger.warning('Attempt %s timed out while fetching Onionoo data.', attempt)
                     if attempt == attempts:
                         raise Exception('Request to Onionoo API timed out after extended wait. The API may be slow or unreachable.')
                     await asyncio.sleep(2)
@@ -237,221 +256,332 @@ class TorCollector:
         except Exception as e:
             import traceback
             error_trace = traceback.format_exc()
-            print(f'ERROR in collect_onionoo: {str(e)}')
-            print(f'Traceback:\n{error_trace}')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.error('ERROR in collect_onionoo: %s\n%s', str(e), error_trace)
+            else:
+                logger.error('ERROR in collect_onionoo: %s', str(e))
             raise Exception(f'Error collecting Onionoo data: {str(e)}. Full traceback in server logs.')
 
     async def _store_relays(self, db: AsyncSession, relays: List[Dict]) -> int:
-        from sqlalchemy import insert, update, select
+        from sqlalchemy import select
         dialect_name = None
         try:
-            async with dbconn.AsyncSessionLocal() as _db_detect:
-                dialect_name = _db_detect.bind.dialect.name
+            dialect_name = getattr(getattr(getattr(dbconn, 'engine', None), 'dialect', None), 'name', None)
         except Exception:
             dialect_name = None
-        if dialect_name == 'postgresql':
-            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+        verbose = bool(getattr(settings, 'TOR_COLLECT_VERBOSE', False))
+        try:
+            batch_size = max(25, int(getattr(settings, 'TOR_COLLECT_BATCH_SIZE', 200) or 25))
+        except Exception:
+            batch_size = 25
+        try:
+            exec_timeout = float(getattr(settings, 'TOR_COLLECT_DB_BATCH_TIMEOUT', 180.0) or 180.0)
+        except Exception:
+            exec_timeout = 180.0
+
         stored_count = 0
         skipped_count = 0
         guard_count = 0
         exit_count = 0
         middle_count = 0
         both_guard_exit_count = 0
-        batch_size = 25
-        total_batches = (len(relays) + batch_size - 1) // batch_size
-        if settings.DEBUG:
-            print(f'Processing {len(relays)} relays in {total_batches} batches of {batch_size}...')
-        for batch_num in range(total_batches):
-            start_idx = batch_num * batch_size
-            end_idx = min(start_idx + batch_size, len(relays))
-            batch = relays[start_idx:end_idx]
-            if settings.DEBUG:
-                print(f'Processing batch {batch_num + 1}/{total_batches} ({len(batch)} relays)...')
-            batch_values = []
-            for relay_data in batch:
-                fingerprint = relay_data.get('fingerprint', relay_data.get('f', ''))
-                if not fingerprint:
-                    skipped_count += 1
-                    continue
-                flags = relay_data.get('flags', [])
-                if not flags:
-                    flags = []
-                elif isinstance(flags, str):
-                    flags = [flags]
-                flags_lower = []
-                for f in flags:
-                    if isinstance(f, str):
-                        flags_lower.append(f.lower())
+        parsed_rows = []
+
+        for relay_data in relays:
+            fingerprint = relay_data.get('fingerprint', relay_data.get('f', ''))
+            if not fingerprint:
+                skipped_count += 1
+                continue
+            flags = relay_data.get('flags', [])
+            if not flags:
+                flags = []
+            elif isinstance(flags, str):
+                flags = [flags]
+            flags_lower = []
+            for f in flags:
+                if isinstance(f, str):
+                    flags_lower.append(f.lower())
+                else:
+                    flags_lower.append(str(f).lower())
+            is_running = relay_data.get('running', relay_data.get('r', False))
+            first_seen = None
+            last_seen = None
+            if relay_data.get('first_seen'):
+                first_seen = datetime.fromisoformat(relay_data['first_seen'].replace('Z', '+00:00'))
+            if relay_data.get('last_seen'):
+                last_seen = datetime.fromisoformat(relay_data['last_seen'].replace('Z', '+00:00'))
+            ip_address = ''
+            port = 0
+            or_addresses = relay_data.get('or_addresses', relay_data.get('a', []))
+            if or_addresses and len(or_addresses) > 0:
+                first_addr = or_addresses[0]
+                if first_addr.startswith('[') and ']' in first_addr:
+                    parts = first_addr.rsplit(']:', 1)
+                    if len(parts) == 2:
+                        ip_address = parts[0][1:]
+                        try:
+                            port = int(parts[1])
+                        except Exception:
+                            port = 0
                     else:
-                        flags_lower.append(str(f).lower())
-                is_running = relay_data.get('running', relay_data.get('r', False))
-                first_seen = None
-                last_seen = None
-                if relay_data.get('first_seen'):
-                    first_seen = datetime.fromisoformat(relay_data['first_seen'].replace('Z', '+00:00'))
-                if relay_data.get('last_seen'):
-                    last_seen = datetime.fromisoformat(relay_data['last_seen'].replace('Z', '+00:00'))
-                ip_address = ''
-                port = 0
-                or_addresses = relay_data.get('or_addresses', relay_data.get('a', []))
-                if or_addresses and len(or_addresses) > 0:
-                    first_addr = or_addresses[0]
-                    if first_addr.startswith('[') and ']' in first_addr:
-                        parts = first_addr.rsplit(']:', 1)
+                        ip_address = first_addr.strip('[]')
+                elif ':' in first_addr:
+                    if first_addr.count(':') > 1 and (not first_addr.startswith('[')):
+                        parts = first_addr.rsplit(':', 1)
                         if len(parts) == 2:
-                            ip_address = parts[0][1:]
+                            ip_address = parts[0]
                             try:
                                 port = int(parts[1])
-                            except:
+                            except Exception:
                                 port = 0
                         else:
-                            ip_address = first_addr.strip('[]')
-                    elif ':' in first_addr:
-                        if first_addr.count(':') > 1 and (not first_addr.startswith('[')):
-                            parts = first_addr.rsplit(':', 1)
-                            if len(parts) == 2:
-                                ip_address = parts[0]
-                                try:
-                                    port = int(parts[1])
-                                except:
-                                    port = 0
-                            else:
-                                ip_address = first_addr
-                        else:
-                            parts = first_addr.split(':')
-                            if len(parts) == 2:
-                                ip_address = parts[0]
-                                try:
-                                    port = int(parts[1])
-                                except:
-                                    port = 0
-                            else:
-                                ip_address = first_addr
+                            ip_address = first_addr
                     else:
-                        ip_address = first_addr
-                if port == 0:
-                    port = relay_data.get('or_port', relay_data.get('orport', 0))
-                    if isinstance(port, str):
-                        try:
-                            port = int(port)
-                        except:
-                            port = 0
-                is_guard_flag = 'guard' in flags_lower
-                is_exit_flag = 'exit' in flags_lower
-                is_running_flag = 'running' in flags_lower
-                is_stable_flag = 'stable' in flags_lower
-                is_fast_flag = 'fast' in flags_lower
-                if is_guard_flag and is_exit_flag:
-                    both_guard_exit_count += 1
-                elif is_guard_flag:
-                    guard_count += 1
-                elif is_exit_flag:
-                    exit_count += 1
-                elif is_running_flag:
-                    middle_count += 1
-                asn_raw = relay_data.get('as', None)
-                asn = None
-                if asn_raw:
-                    if isinstance(asn_raw, int):
-                        asn = asn_raw
-                    elif isinstance(asn_raw, str):
-                        asn_str = asn_raw.replace('AS', '').strip()
-                        try:
-                            asn = int(asn_str)
-                        except (ValueError, TypeError):
-                            asn = None
-                relay_dict = {'id': fingerprint, 'nickname': relay_data.get('nickname', relay_data.get('n', '')), 'ip_address': ip_address, 'port': port, 'is_guard': is_guard_flag, 'is_exit': is_exit_flag, 'is_middle': is_running_flag and (not is_guard_flag) and (not is_exit_flag), 'is_stable': is_stable_flag, 'is_fast': is_fast_flag, 'is_valid': is_running or 'valid' in flags_lower or is_running_flag, 'bandwidth': relay_data.get('observed_bandwidth', 0), 'uptime': relay_data.get('uptime', 0), 'first_seen': first_seen, 'last_seen': last_seen, 'asn': asn, 'as_name': relay_data.get('as_name', None), 'country': relay_data.get('country', ''), 'family': json.dumps(relay_data.get('family', [])), 'consensus_weight': relay_data.get('consensus_weight', 0), 'consensus_data': json.dumps(relay_data), 'updated_at': datetime.now(timezone.utc)}
-                batch_values.append(relay_dict)
-                stored_count += 1
-            if not batch_values:
-                print(f'  ⚠ Batch {batch_num + 1} had no valid relays, skipping...')
-                continue
-            try:
-                print(f'  Executing bulk upsert for batch {batch_num + 1}/{total_batches} ({len(batch_values)} relays)...')
-                stmt = pg_insert(Relay).values(batch_values)
-                stmt = stmt.on_conflict_do_update(index_elements=['id'], set_={'nickname': stmt.excluded.nickname, 'ip_address': stmt.excluded.ip_address, 'port': stmt.excluded.port, 'is_guard': stmt.excluded.is_guard, 'is_exit': stmt.excluded.is_exit, 'is_middle': stmt.excluded.is_middle, 'is_stable': stmt.excluded.is_stable, 'is_fast': stmt.excluded.is_fast, 'is_valid': stmt.excluded.is_valid, 'bandwidth': stmt.excluded.bandwidth, 'uptime': stmt.excluded.uptime, 'first_seen': stmt.excluded.first_seen, 'last_seen': stmt.excluded.last_seen, 'asn': stmt.excluded.asn, 'as_name': stmt.excluded.as_name, 'country': stmt.excluded.country, 'family': stmt.excluded.family, 'consensus_weight': stmt.excluded.consensus_weight, 'consensus_data': stmt.excluded.consensus_data, 'updated_at': stmt.excluded.updated_at})
-                import time, asyncio
-                start_time = time.time()
+                        parts = first_addr.split(':')
+                        if len(parts) == 2:
+                            ip_address = parts[0]
+                            try:
+                                port = int(parts[1])
+                            except Exception:
+                                port = 0
+                        else:
+                            ip_address = first_addr
+                else:
+                    ip_address = first_addr
+            if port == 0:
+                port = relay_data.get('or_port', relay_data.get('orport', 0))
+                if isinstance(port, str):
+                    try:
+                        port = int(port)
+                    except Exception:
+                        port = 0
+            is_guard_flag = 'guard' in flags_lower
+            is_exit_flag = 'exit' in flags_lower
+            is_running_flag = 'running' in flags_lower
+            is_stable_flag = 'stable' in flags_lower
+            is_fast_flag = 'fast' in flags_lower
+            if is_guard_flag and is_exit_flag:
+                both_guard_exit_count += 1
+            elif is_guard_flag:
+                guard_count += 1
+            elif is_exit_flag:
+                exit_count += 1
+            elif is_running_flag:
+                middle_count += 1
+            asn_raw = relay_data.get('as', None)
+            asn = None
+            if asn_raw:
+                if isinstance(asn_raw, int):
+                    asn = asn_raw
+                elif isinstance(asn_raw, str):
+                    asn_str = asn_raw.replace('AS', '').strip()
+                    try:
+                        asn = int(asn_str)
+                    except (ValueError, TypeError):
+                        asn = None
+            parsed_rows.append({
+                'id': fingerprint,
+                'nickname': relay_data.get('nickname', relay_data.get('n', '')),
+                'ip_address': ip_address,
+                'port': port,
+                'is_guard': is_guard_flag,
+                'is_exit': is_exit_flag,
+                'is_middle': is_running_flag and (not is_guard_flag) and (not is_exit_flag),
+                'is_stable': is_stable_flag,
+                'is_fast': is_fast_flag,
+                'is_valid': is_running or 'valid' in flags_lower or is_running_flag,
+                'bandwidth': relay_data.get('observed_bandwidth', 0),
+                'uptime': relay_data.get('uptime', 0),
+                'first_seen': first_seen,
+                'last_seen': last_seen,
+                'asn': asn,
+                'as_name': relay_data.get('as_name', None),
+                'country': relay_data.get('country', ''),
+                'family': json.dumps(relay_data.get('family', [])),
+                'consensus_weight': relay_data.get('consensus_weight', 0),
+                'consensus_data': json.dumps(relay_data),
+                'updated_at': datetime.now(timezone.utc)
+            })
+
+        stored_count = len(parsed_rows)
+        if stored_count == 0:
+            return 0
+
+        redis = await self._get_redis()
+        last_percent = -1
+
+        if dialect_name == 'postgresql':
+            from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+            async def upsert_chunk(rows: List[Dict]):
+                if not rows:
+                    return
+                stmt = pg_insert(Relay).values(rows)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=['id'],
+                    set_={
+                        'nickname': stmt.excluded.nickname,
+                        'ip_address': stmt.excluded.ip_address,
+                        'port': stmt.excluded.port,
+                        'is_guard': stmt.excluded.is_guard,
+                        'is_exit': stmt.excluded.is_exit,
+                        'is_middle': stmt.excluded.is_middle,
+                        'is_stable': stmt.excluded.is_stable,
+                        'is_fast': stmt.excluded.is_fast,
+                        'is_valid': stmt.excluded.is_valid,
+                        'bandwidth': stmt.excluded.bandwidth,
+                        'uptime': stmt.excluded.uptime,
+                        'first_seen': stmt.excluded.first_seen,
+                        'last_seen': stmt.excluded.last_seen,
+                        'asn': stmt.excluded.asn,
+                        'as_name': stmt.excluded.as_name,
+                        'country': stmt.excluded.country,
+                        'family': stmt.excluded.family,
+                        'consensus_weight': stmt.excluded.consensus_weight,
+                        'consensus_data': stmt.excluded.consensus_data,
+                        'updated_at': stmt.excluded.updated_at
+                    }
+                )
                 try:
-                    await asyncio.wait_for(db.execute(stmt), timeout=60.0)
+                    await asyncio.wait_for(db.execute(stmt), timeout=exec_timeout)
                     await db.commit()
-                    elapsed = time.time() - start_time
-                    print(f'  ✓ Batch {batch_num + 1}/{total_batches} completed in {elapsed:.2f}s ({len(batch_values)} relays)')
-                    print(f'     Progress: {(batch_num + 1) / total_batches * 100:.1f}%')
-                    redis = await self._get_redis()
+                except asyncio.TimeoutError:
+                    await db.rollback()
+                    if len(rows) <= 25:
+                        raise
+                    mid = len(rows) // 2
+                    await upsert_chunk(rows[:mid])
+                    await upsert_chunk(rows[mid:])
+                except Exception:
+                    await db.rollback()
+                    if len(rows) <= 25:
+                        raise
+                    mid = len(rows) // 2
+                    await upsert_chunk(rows[:mid])
+                    await upsert_chunk(rows[mid:])
+
+            total = stored_count
+            for i in range(0, total, batch_size):
+                chunk = parsed_rows[i:i + batch_size]
+                try:
+                    await upsert_chunk(chunk)
+                except Exception as e:
+                    if verbose:
+                        logger.exception('Failed storing a relay chunk: %s', e)
+                    else:
+                        logger.error('Failed storing a relay chunk: %s', e)
+                percent = int(min(100, ((i + len(chunk)) / total) * 100))
+                if percent != last_percent:
+                    last_percent = percent
                     if redis:
                         try:
-                            percent = int((batch_num + 1) / total_batches * 100)
                             await redis.set('tor:refresh:progress', json.dumps({'percent': percent, 'phase': 'store'}))
                         except Exception:
                             pass
                     else:
-                        percent = int((batch_num + 1) / total_batches * 100)
                         TorCollector.set_refresh_progress(percent, 'store')
-                except asyncio.TimeoutError:
-                    print(f'  ⚠ Batch {batch_num + 1} timed out after 60s, trying individual inserts...')
-                    await db.rollback()
-                    raise Exception('Batch timeout')
-            except Exception as e:
-                import traceback
-                error_trace = traceback.format_exc()
-                print(f'  ✗ Error in batch {batch_num + 1}: {e}')
-                print(f'  Error details: {error_trace}')
+        elif dialect_name == 'sqlite':
+            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+            async def upsert_chunk(rows: List[Dict]):
+                if not rows:
+                    return
+                stmt = sqlite_insert(Relay).values(rows)
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=['id'],
+                    set_={
+                        'nickname': stmt.excluded.nickname,
+                        'ip_address': stmt.excluded.ip_address,
+                        'port': stmt.excluded.port,
+                        'is_guard': stmt.excluded.is_guard,
+                        'is_exit': stmt.excluded.is_exit,
+                        'is_middle': stmt.excluded.is_middle,
+                        'is_stable': stmt.excluded.is_stable,
+                        'is_fast': stmt.excluded.is_fast,
+                        'is_valid': stmt.excluded.is_valid,
+                        'bandwidth': stmt.excluded.bandwidth,
+                        'uptime': stmt.excluded.uptime,
+                        'first_seen': stmt.excluded.first_seen,
+                        'last_seen': stmt.excluded.last_seen,
+                        'asn': stmt.excluded.asn,
+                        'as_name': stmt.excluded.as_name,
+                        'country': stmt.excluded.country,
+                        'family': stmt.excluded.family,
+                        'consensus_weight': stmt.excluded.consensus_weight,
+                        'consensus_data': stmt.excluded.consensus_data,
+                        'updated_at': stmt.excluded.updated_at
+                    }
+                )
                 try:
+                    await asyncio.wait_for(db.execute(stmt), timeout=exec_timeout)
+                    await db.commit()
+                except asyncio.TimeoutError:
                     await db.rollback()
-                except Exception as rollback_error:
-                    print(f'  ⚠ Rollback warning: {rollback_error}')
-                print(f'  Attempting individual inserts for batch {batch_num + 1}...')
-                individual_success = 0
-                for idx, relay_dict in enumerate(batch_values):
-                    try:
-                        relay = Relay(**relay_dict)
-                        db.add(relay)
-                        await db.flush()
-                        await db.commit()
-                        individual_success += 1
-                    except Exception:
+                    if len(rows) <= 25:
+                        raise
+                    mid = len(rows) // 2
+                    await upsert_chunk(rows[:mid])
+                    await upsert_chunk(rows[mid:])
+                except Exception:
+                    await db.rollback()
+                    if len(rows) <= 25:
+                        raise
+                    mid = len(rows) // 2
+                    await upsert_chunk(rows[:mid])
+                    await upsert_chunk(rows[mid:])
+
+            total = stored_count
+            for i in range(0, total, batch_size):
+                chunk = parsed_rows[i:i + batch_size]
+                try:
+                    await upsert_chunk(chunk)
+                except Exception as e:
+                    if verbose:
+                        logger.exception('Failed storing a relay chunk: %s', e)
+                    else:
+                        logger.error('Failed storing a relay chunk: %s', e)
+                percent = int(min(100, ((i + len(chunk)) / total) * 100))
+                if percent != last_percent:
+                    last_percent = percent
+                    if redis:
                         try:
-                            await db.rollback()
+                            await redis.set('tor:refresh:progress', json.dumps({'percent': percent, 'phase': 'store'}))
                         except Exception:
                             pass
-                        continue
-                print(f'  ✓ Batch {batch_num + 1} completed via individual inserts ({individual_success}/{len(batch_values)} relays)')
-        else:
-            individual_success = 0
-            for relay_dict in batch_values:
-                try:
-                    result = await db.execute(select(Relay).where(Relay.id == relay_dict['id']))
-                    existing = result.scalar_one_or_none()
-                    if existing:
-                        for k, v in relay_dict.items():
-                            setattr(existing, k, v)
-                        await db.flush()
-                        await db.commit()
                     else:
-                        relay = Relay(**relay_dict)
-                        db.add(relay)
-                        await db.flush()
-                        await db.commit()
-                        individual_success += 1
+                        TorCollector.set_refresh_progress(percent, 'store')
+        else:
+            for i in range(0, stored_count, batch_size):
+                chunk = parsed_rows[i:i + batch_size]
+                try:
+                    for row in chunk:
+                        result = await db.execute(select(Relay).where(Relay.id == row['id']))
+                        existing = result.scalar_one_or_none()
+                        if existing:
+                            for k, v in row.items():
+                                setattr(existing, k, v)
+                        else:
+                            db.add(Relay(**row))
+                    await db.commit()
                 except Exception:
                     try:
                         await db.rollback()
                     except Exception:
                         pass
-                    continue
-            print(f'  ✓ Batch {batch_num + 1}/{total_batches} stored (sqlite fallback)')
-        print(f"\n{'=' * 60}")
-        print(f'RELAY STORAGE SUMMARY')
-        print(f"{'=' * 60}")
-        print(f'Total relays stored: {stored_count}')
-        print(f'Skipped (invalid): {skipped_count}')
-        print(f'\nRelay Types:')
-        print(f'  Guards: {guard_count}')
-        print(f'  Exits: {exit_count}')
-        print(f'  Middle: {middle_count}')
-        print(f'  Both Guard+Exit: {both_guard_exit_count}')
-        print(f"{'=' * 60}\n")
+                percent = int(min(100, ((i + len(chunk)) / stored_count) * 100))
+                if percent != last_percent:
+                    last_percent = percent
+                    if redis:
+                        try:
+                            await redis.set('tor:refresh:progress', json.dumps({'percent': percent, 'phase': 'store'}))
+                        except Exception:
+                            pass
+                    else:
+                        TorCollector.set_refresh_progress(percent, 'store')
+
+        if verbose:
+            logger.info('Relay storage summary: stored=%s skipped=%s guards=%s exits=%s middles=%s both_guard_exit=%s', stored_count, skipped_count, guard_count, exit_count, middle_count, both_guard_exit_count)
         return stored_count
 
     async def get_active_exits(self, start_time: datetime, end_time: datetime) -> List[Relay]:
@@ -536,7 +666,8 @@ class TorCollector:
             relays = result.scalars().all()
             consensus_data = {'timestamp': datetime.now(timezone.utc).isoformat(), 'relays': [{'fingerprint': r.id, 'ip': r.ip_address, 'is_exit': r.is_exit, 'is_guard': r.is_guard, 'bandwidth': r.bandwidth, 'last_seen': r.last_seen.isoformat() if r.last_seen else None} for r in relays]}
             await redis.setex('tor:consensus', settings.CONSENSUS_CACHE_TTL, json.dumps(consensus_data))
-            print('Cached consensus data in Redis')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Cached consensus data in Redis')
             try:
                 types = [None, 'guard', 'exit']
                 sizes = [100, 200, 300]
