@@ -3,9 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 from contextlib import asynccontextmanager
+
 import uvicorn
 import asyncio
 import os
+
 from config.settings import settings
 from database.connection import init_db, close_db
 from services.tor_collector import TorCollector
@@ -74,6 +76,10 @@ logging.getLogger('uvicorn').setLevel(logging.WARNING)
 logging.getLogger('uvicorn.access').setLevel(logging.WARNING)
 logging.getLogger('sqlalchemy').setLevel(logging.WARNING)
 logging.getLogger('sqlalchemy.engine').setLevel(logging.WARNING)
+logging.getLogger('sqlalchemy.pool').setLevel(logging.WARNING)
+logging.getLogger('services.tor_collector').setLevel(logging.WARNING)
+logging.getLogger('workers.tor_refresh_worker').setLevel(logging.WARNING)
+logging.getLogger('database.connection').setLevel(logging.WARNING)
 app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS, allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
 app.add_middleware(AuditMiddleware)
 app.add_middleware(GZipMiddleware, minimum_size=256)

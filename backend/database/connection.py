@@ -3,6 +3,7 @@ from sqlalchemy.orm import declarative_base
 from config.settings import settings
 import redis.asyncio as redis
 import asyncio
+import logging
 from urllib.parse import urlparse, quote
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ AsyncSessionLocal = None
 Base = declarative_base()
 from typing import Optional
 redis_client: Optional[redis.Redis] = None
+logger = logging.getLogger(__name__)
 
 async def init_db():
     global redis_client, engine, AsyncSessionLocal
@@ -19,7 +21,7 @@ async def init_db():
     parsed = urlparse(db_url)
     if parsed.scheme.startswith('postgres'):
         pg_url = db_url.replace('postgresql://', 'postgresql+asyncpg://')
-        engine = create_async_engine(pg_url, echo=settings.DEBUG, future=True, pool_pre_ping=True, pool_size=10, max_overflow=20, connect_args={'command_timeout': 300, 'server_settings': {'statement_timeout': '300000'}})
+        engine = create_async_engine(pg_url, echo=getattr(settings, 'SQL_ECHO', False), future=True, pool_pre_ping=True, pool_size=10, max_overflow=20, connect_args={'command_timeout': 300, 'server_settings': {'statement_timeout': '300000'}})
     elif parsed.scheme.startswith('sqlite') or not db_url:
         if not db_url:
             db_file = Path('tor_analysis.db').absolute()
@@ -31,9 +33,9 @@ async def init_db():
                 db_file = Path(path_part).absolute()
                 db_file.parent.mkdir(parents=True, exist_ok=True)
                 db_url = f'sqlite+aiosqlite:///{db_file}'
-        engine = create_async_engine(db_url, echo=settings.DEBUG, future=True, connect_args={'timeout': 30})
+        engine = create_async_engine(db_url, echo=getattr(settings, 'SQL_ECHO', False), future=True, connect_args={'timeout': 30})
     else:
-        engine = create_async_engine(db_url, echo=settings.DEBUG, future=True)
+        engine = create_async_engine(db_url, echo=getattr(settings, 'SQL_ECHO', False), future=True)
     AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     from database.models import Flow, Relay, AnalysisResult, GuardEstimate
     try:
@@ -50,7 +52,7 @@ async def init_db():
         db_file = Path('tor_analysis.db').absolute()
         db_file.parent.mkdir(parents=True, exist_ok=True)
         db_url = f'sqlite+aiosqlite:///{db_file}'
-        engine = create_async_engine(db_url, echo=settings.DEBUG, future=True, connect_args={'timeout': 30})
+        engine = create_async_engine(db_url, echo=getattr(settings, 'SQL_ECHO', False), future=True, connect_args={'timeout': 30})
         AsyncSessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         async with engine.begin() as conn:
             try:
@@ -94,10 +96,10 @@ async def init_db():
         try:
             redis_client = await redis.from_url(default_redis_url, decode_responses=True, socket_connect_timeout=1)
             await asyncio.wait_for(redis_client.ping(), timeout=1.0)
-            print('✓ Database and Redis initialized')
-        except:
+            logger.info('Database and Redis initialized')
+        except Exception:
             redis_client = None
-            print('✓ Database initialized (Redis optional, not connected)')
+            logger.info('Database initialized (Redis optional, not connected)')
 
 async def close_db():
     global redis_client, engine
@@ -106,9 +108,9 @@ async def close_db():
     if redis_client:
         try:
             await redis_client.close()
-        except:
+        except Exception:
             pass
-    print('Database connections closed')
+    logger.info('Database connections closed')
 
 async def get_db():
     if AsyncSessionLocal is None:

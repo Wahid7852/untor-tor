@@ -5,10 +5,12 @@ import os
 class Settings(BaseSettings):
     HOST: str = '0.0.0.0'
     PORT: int = 8000
-    DEBUG: bool = False
-    CORS_ORIGINS: List[str] = ['http://localhost:3000', 'http://localhost:5173']
-    DATABASE_URL: str = 'postgresql://postgres:Wahid%4078521@db.yvmbuepxujtmiujapimx.supabase.co:5432/postgres'
-    REDIS_URL: str = 'rediss://default:ATelAAIncDExMmI1YmM0MmNlOGE0NGEzYmNlN2IwMjAzOTIwYzUyN3AxMTQyNDU@informed-eel-14245.upstash.io:6379'
+    DEBUG: bool = True
+    SQL_ECHO: bool = True
+    CORS_ORIGINS: List[str]
+    DATABASE_URL: str
+    REDIS_URL: str
+
     UPSTASH_REDIS_REST_URL: str = ''
     UPSTASH_REDIS_REST_TOKEN: str = ''
     STORAGE_TYPE: str = 'local'
@@ -30,6 +32,13 @@ class Settings(BaseSettings):
     MAX_CANDIDATE_EXITS: int = 30
     FAST_MAX_CANDIDATE_EXITS: int = 10
     MAX_CIRCUIT_PATHS: int = 1000
+    MAX_MIDDLE_CANDIDATES: int = 50
+    MAX_MIDDLE_HOPS: int = 3
+    MAX_MIDDLE_POOL: int = 30
+    TOR_COLLECT_VERBOSE: bool = False
+    TOR_COLLECT_BATCH_SIZE: int = 200
+    TOR_COLLECT_DB_BATCH_TIMEOUT: float = 180.0
+    TOR_COLLECT_STORE_TIMEOUT: int = 1800
     MONTE_CARLO_SAMPLES: int = 10000
     FAST_MONTE_CARLO_SAMPLES: int = 500
     BAYESIAN_ALPHA: float = 1.0
@@ -45,9 +54,12 @@ class Settings(BaseSettings):
     GUARDS_CACHE_TTL: int = 120
     MAP_CACHE_TTL: int = 1800
     EXITS_CACHE_TTL: int = 120
+    GEOIP_ASN_DB_PATH: str = ''
+    GEOIP_CITY_DB_PATH: str = ''
 
     class Config:
         env_file = '.env'
         case_sensitive = True
+
 settings = Settings()
 os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
