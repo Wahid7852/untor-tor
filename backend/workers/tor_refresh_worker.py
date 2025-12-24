@@ -1,13 +1,18 @@
 import asyncio
+import logging
 from config.settings import settings
 from services.tor_collector import TorCollector
+
+logger = logging.getLogger(__name__)
 
 async def start_tor_refresh_worker():
     collector = TorCollector()
     await asyncio.sleep(60)
     while True:
+        redis = None
         try:
-            print('Background worker: Refreshing Tor network data...')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Background worker: Refreshing Tor network data...')
             from database.connection import get_redis
             redis = await get_redis()
             if redis:
@@ -32,9 +37,10 @@ async def start_tor_refresh_worker():
                         await redis_client.delete('tor:relay_map')
                 except:
                     pass
-            print('Background worker: Tor data refresh complete')
+            if getattr(settings, 'TOR_COLLECT_VERBOSE', False):
+                logger.info('Background worker: Tor data refresh complete')
         except Exception as e:
-            print(f'Background worker: Error refreshing Tor data: {e}')
+            logger.warning('Background worker: Error refreshing Tor data: %s', e)
         finally:
             if redis:
                 try:
