@@ -2,6 +2,31 @@
   min-height: 100vh;
   display: flex;
   flex-direction: column;
+  position: relative;
+  isolation: isolate;
+}
+
+.layout::before {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(800px 500px at 15% 20%, rgba(59, 130, 246, 0.12), transparent 60%),
+    radial-gradient(700px 450px at 85% 30%, rgba(34, 197, 94, 0.10), transparent 62%),
+    radial-gradient(900px 560px at 50% 90%, rgba(239, 68, 68, 0.08), transparent 65%),
+    url('/tn-police-badge.png');
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: cover, cover, cover, min(560px, 70vw);
+  opacity: 0.08;
+  filter: saturate(0.9);
+}
+
+:root[data-theme="dark"] .layout::before {
+  opacity: 0.06;
+  filter: saturate(0.8) brightness(0.85);
 }
 
 .navbar {
