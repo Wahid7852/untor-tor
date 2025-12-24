@@ -2,11 +2,11 @@ from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, WebSock
 from fastapi.responses import FileResponse, JSONResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, delete
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from pydantic import BaseModel
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from database.connection import get_db, AsyncSessionLocal
 from database.models import Flow, Relay, AnalysisResult, GuardEstimate
 from services.flow_processor import FlowProcessor
@@ -28,6 +28,87 @@ guard_estimator = GuardEstimator()
 report_generator = ReportGenerator()
 tor_collector = TorCollector()
 _system_state = {'pcap': None, 'tor_refresh': None, 'server_time': None}
+_geoip_state: Dict[str, Any] = {'loaded': False, 'asn': None, 'city': None}
+
+def _get_geoip_readers() -> Dict[str, Any]:
+    if _geoip_state.get('loaded'):
+        return _geoip_state
+    _geoip_state['loaded'] = True
+    asn_path = getattr(settings, 'GEOIP_ASN_DB_PATH', '') or ''
+    city_path = getattr(settings, 'GEOIP_CITY_DB_PATH', '') or ''
+    if asn_path or city_path:
+        try:
+            import geoip2.database
+            if asn_path:
+                try:
+                    _geoip_state['asn'] = geoip2.database.Reader(asn_path)
+                except Exception:
+                    _geoip_state['asn'] = None
+            if city_path:
+                try:
+                    _geoip_state['city'] = geoip2.database.Reader(city_path)
+                except Exception:
+                    _geoip_state['city'] = None
+        except Exception:
+            _geoip_state['asn'] = None
+            _geoip_state['city'] = None
+    return _geoip_state
+
+def _ip_intel(ip: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not ip:
+        return None
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(ip)
+    except Exception:
+        return None
+    ip_type = 'public'
+    if addr.is_private:
+        ip_type = 'private'
+    elif addr.is_loopback:
+        ip_type = 'loopback'
+    elif addr.is_multicast:
+        ip_type = 'multicast'
+    elif addr.is_reserved:
+        ip_type = 'reserved'
+
+    payload: Dict[str, Any] = {'ip': ip, 'type': ip_type}
+    if ip_type != 'public':
+        return payload
+
+    readers = _get_geoip_readers()
+    asn_reader = readers.get('asn')
+    city_reader = readers.get('city')
+    if asn_reader:
+        try:
+            resp = asn_reader.asn(ip)
+            payload['asn'] = resp.autonomous_system_number
+            payload['as_name'] = resp.autonomous_system_organization
+        except Exception:
+            pass
+    if city_reader:
+        try:
+            resp = city_reader.city(ip)
+            city_name = (resp.city.names or {}).get('en') if resp.city else None
+            country_name = (resp.country.names or {}).get('en') if resp.country else None
+            subdivision_name = None
+            try:
+                if resp.subdivisions and len(resp.subdivisions) > 0:
+                    subdivision_name = (resp.subdivisions[0].names or {}).get('en')
+            except Exception:
+                subdivision_name = None
+            payload['geo'] = {
+                'city': city_name,
+                'region': subdivision_name,
+                'country': country_name,
+                'country_code': resp.country.iso_code if resp.country else None,
+                'timezone': resp.location.time_zone if resp.location else None,
+                'latitude': float(resp.location.latitude) if resp.location and resp.location.latitude is not None else None,
+                'longitude': float(resp.location.longitude) if resp.location and resp.location.longitude is not None else None
+            }
+        except Exception:
+            pass
+    return payload
 
 async def _process_pcap_job(file_id: str, file_path: str, filename: str):
     try:
@@ -155,7 +236,6 @@ async def upload_pcap(file: UploadFile=File(...), db: AsyncSession=Depends(get_d
             result = await db.execute(select(Flow).where(Flow.id.in_(flow_ids)))
             flows = list(result.scalars().all())
         if not flows:
-            from datetime import datetime, timedelta
             recent_time = datetime.utcnow() - timedelta(seconds=10)
             result = await db.execute(select(Flow).where(Flow.created_at >= recent_time).order_by(Flow.created_at.desc()))
             flows = list(result.scalars().all())
@@ -910,6 +990,48 @@ async def get_relay_map(max_nodes: int=300, type: Optional[str]=None, q: Optiona
         resp.headers['Last-Modified'] = last_refresh
     return resp
 
+@router.get('/relays/{fingerprint}')
+async def get_relay_by_fingerprint(fingerprint: str, db: AsyncSession=Depends(get_db), request: Request=None):
+    fp = (fingerprint or '').strip()
+    if not fp:
+        raise HTTPException(status_code=400, detail='Fingerprint is required')
+    relay_result = await db.execute(select(Relay).where(Relay.id == fp))
+    relay = relay_result.scalar_one_or_none()
+    if not relay and fp.upper() != fp:
+        relay_result = await db.execute(select(Relay).where(Relay.id == fp.upper()))
+        relay = relay_result.scalar_one_or_none()
+    if not relay:
+        raise HTTPException(status_code=404, detail='Relay not found')
+    payload = {
+        'id': relay.id,
+        'nickname': relay.nickname,
+        'ip_address': relay.ip_address,
+        'port': relay.port,
+        'is_guard': relay.is_guard,
+        'is_exit': relay.is_exit,
+        'is_middle': relay.is_middle,
+        'bandwidth': relay.bandwidth,
+        'country': relay.country,
+        'asn': relay.asn,
+        'as_name': relay.as_name,
+        'last_seen': relay.last_seen.isoformat() if relay.last_seen else None
+    }
+    import json, hashlib
+    raw = json.dumps(payload).encode('utf-8')
+    etag = hashlib.md5(raw).hexdigest()
+    inm = request.headers.get('if-none-match') if request else None
+    if inm and inm == etag:
+        return Response(status_code=304)
+    resp = JSONResponse(content=payload)
+    resp.headers['ETag'] = etag
+    resp.headers['Cache-Control'] = f'public, max-age={settings.RELAY_CACHE_TTL}, stale-while-revalidate={max(120, settings.RELAY_CACHE_TTL // 3)}'
+    try:
+        if relay.last_seen:
+            resp.headers['Last-Modified'] = relay.last_seen.isoformat()
+    except Exception:
+        pass
+    return resp
+
 @router.get('/analysis-results')
 async def get_analysis_results(flow_id: Optional[str]=None, skip: int=0, limit: int=100, db: AsyncSession=Depends(get_db), request: Request=None):
     query = select(AnalysisResult)
@@ -1025,19 +1147,134 @@ async def get_relay_countries(db: AsyncSession=Depends(get_db), request: Request
         raise HTTPException(status_code=500, detail=f'Error getting relay countries: {str(e)}')
 
 @router.get('/reconstruct-path/{flow_id}')
-async def reconstruct_path(flow_id: str, db: AsyncSession=Depends(get_db)):
+async def reconstruct_path(flow_id: str, db: AsyncSession=Depends(get_db), request: Request=None):
     query = select(AnalysisResult).where(AnalysisResult.flow_id == flow_id).order_by(AnalysisResult.analysis_timestamp.desc()).limit(1)
     result = await db.execute(query)
     analysis = result.scalar_one_or_none()
     if not analysis:
         raise HTTPException(status_code=404, detail='Analysis result not found')
+    flow_result = await db.execute(select(Flow).where(Flow.id == analysis.flow_id))
+    flow = flow_result.scalar_one_or_none()
+    def relay_to_dict(relay: Relay):
+        ip_info = _ip_intel(relay.ip_address)
+        if ip_info and relay.asn and not ip_info.get('asn'):
+            ip_info['asn'] = relay.asn
+        if ip_info and relay.as_name and not ip_info.get('as_name'):
+            ip_info['as_name'] = relay.as_name
+        return {
+            'id': relay.id,
+            'nickname': relay.nickname,
+            'ip_address': relay.ip_address,
+            'country': relay.country,
+            'bandwidth': relay.bandwidth,
+            'asn': relay.asn,
+            'as_name': relay.as_name,
+            'ip_info': ip_info
+        }
+
+    alt_paths = analysis.alternative_paths or []
+    try:
+        import json
+        if isinstance(alt_paths, str):
+            alt_paths = json.loads(alt_paths)
+    except Exception:
+        alt_paths = []
+    if not isinstance(alt_paths, list):
+        alt_paths = []
+
+    if (not alt_paths) and analysis.guard_fingerprint and analysis.exit_fingerprint:
+        try:
+            import json
+            def parse_family(relay: Relay) -> set:
+                try:
+                    fam = relay.family
+                    if not fam:
+                        return set()
+                    if isinstance(fam, str):
+                        fam = json.loads(fam)
+                    if isinstance(fam, list):
+                        return {str(x) for x in fam if x}
+                except Exception:
+                    return set()
+                return set()
+
+            guard_res = await db.execute(select(Relay).where(Relay.id == analysis.guard_fingerprint))
+            guard = guard_res.scalar_one_or_none()
+            exit_res = await db.execute(select(Relay).where(Relay.id == analysis.exit_fingerprint))
+            exit_relay = exit_res.scalar_one_or_none()
+            if guard and exit_relay:
+                middles_res = await db.execute(select(Relay).where(Relay.is_middle == True, Relay.is_valid == True, Relay.id != guard.id, Relay.id != exit_relay.id).limit(500))
+                middles = list(middles_res.scalars().all())
+                guard_family = parse_family(guard)
+                exit_family = parse_family(exit_relay)
+                usable = []
+                for m in middles:
+                    if m.id in guard_family or m.id in exit_family:
+                        continue
+                    m_family = parse_family(m)
+                    if guard.id in m_family or exit_relay.id in m_family:
+                        continue
+                    usable.append(m)
+                if not usable:
+                    usable = middles
+                bws = [float(m.bandwidth or 0) for m in usable]
+                max_bw = max(bws) if bws else 1.0
+                exit_sim = float(analysis.exit_match_score or analysis.timing_correlation or 0.0)
+                guard_conf = float(analysis.guard_confidence or 0.0)
+                alt_paths = []
+                pool = sorted(usable, key=lambda m: (m.bandwidth or 0), reverse=True)[: min(30, len(usable))]
+                strength_map = {m.id: (float(m.bandwidth or 0) / max_bw if max_bw > 0 else 0.0) for m in pool}
+
+                def add_chain(chain_ids: List[str]):
+                    if not chain_ids:
+                        return
+                    chain_strengths = [strength_map.get(mid, 0.0) for mid in chain_ids]
+                    chain_strength = float(sum(chain_strengths) / len(chain_strengths)) if chain_strengths else 0.0
+                    chain_strength *= float(0.92 ** (len(chain_ids) - 1))
+                    conf = exit_sim * 0.6 + guard_conf * 0.25 + chain_strength * 0.15
+                    alt_paths.append({'guard': guard.id, 'exit': exit_relay.id, 'middle': chain_ids[0], 'middles': chain_ids, 'confidence': conf, 'middle_confidence': chain_strength})
+
+                for m in pool:
+                    add_chain([m.id])
+                if len(pool) >= 2:
+                    for i in range(min(len(pool), 20)):
+                        for j in range(i + 1, min(len(pool), 20)):
+                            add_chain([pool[i].id, pool[j].id])
+                            if len(alt_paths) >= 150:
+                                break
+                        if len(alt_paths) >= 150:
+                            break
+                if len(pool) >= 3:
+                    import random
+                    ids = [m.id for m in pool[:20]]
+                    for _ in range(120):
+                        add_chain(random.sample(ids, k=3))
+                alt_paths.sort(key=lambda a: a.get('confidence', 0.0), reverse=True)
+                alt_paths = alt_paths[:max(1, int(getattr(settings, 'MAX_MIDDLE_CANDIDATES', 50)))]
+        except Exception:
+            alt_paths = []
+
+    fingerprints = set()
+    for fp in [analysis.guard_fingerprint, analysis.middle_fingerprint, analysis.exit_fingerprint]:
+        if fp:
+            fingerprints.add(fp)
+    for p in alt_paths:
+        if isinstance(p, dict):
+            for k in ['guard', 'middle', 'exit']:
+                v = p.get(k)
+                if v:
+                    fingerprints.add(v)
+            mids = p.get('middles')
+            if isinstance(mids, list):
+                for mid in mids:
+                    if mid:
+                        fingerprints.add(mid)
     relays = {}
-    for fingerprint in [analysis.guard_fingerprint, analysis.middle_fingerprint, analysis.exit_fingerprint]:
-        if fingerprint:
-            relay_result = await db.execute(select(Relay).where(Relay.id == fingerprint))
-            relay = relay_result.scalar_one_or_none()
-            if relay:
-                relays[fingerprint] = {'id': relay.id, 'nickname': relay.nickname, 'ip_address': relay.ip_address, 'country': relay.country, 'bandwidth': relay.bandwidth}
+    if fingerprints:
+        relays_res = await db.execute(select(Relay).where(Relay.id.in_(list(fingerprints))))
+        for relay in relays_res.scalars().all():
+            relays[relay.id] = relay_to_dict(relay)
+
     reasoning = analysis.path_reasoning or {}
     try:
         if not reasoning or 'confidence_breakdown' not in reasoning:
@@ -1051,8 +1288,6 @@ async def reconstruct_path(flow_id: str, db: AsyncSession=Depends(get_db)):
                 low_reasons.append('weak exit timing similarity')
             if guard_conf < 0.5:
                 low_reasons.append('low guard confidence')
-            flow_result = await db.execute(select(Flow).where(Flow.id == analysis.flow_id))
-            flow = flow_result.scalar_one_or_none()
             if flow:
                 if (flow.packet_count or 0) < 100:
                     low_reasons.append('limited packet count')
@@ -1065,15 +1300,124 @@ async def reconstruct_path(flow_id: str, db: AsyncSession=Depends(get_db)):
             reasoning = {'exit_selection': 'IP address match' if exit_similarity >= 0.9 else 'Fallback selection' if exit_similarity <= 0.25 else 'DTW timing correlation', 'confidence_breakdown': {'exit_similarity': exit_similarity, 'guard_confidence': guard_conf, 'device_attribution_confidence': device_conf if device_conf is not None else None, 'weights': {'exit': 0.7, 'guard': 0.3, 'base_blend': base_blend, 'device_blend': device_blend}, 'final_confidence': analysis.path_confidence}, 'low_confidence_reasons': low_reasons}
     except Exception:
         pass
-    payload = {'flow_id': flow_id, 'path': {'guard': relays.get(analysis.guard_fingerprint) if analysis.guard_fingerprint else None, 'middle': relays.get(analysis.middle_fingerprint) if analysis.middle_fingerprint else None, 'exit': relays.get(analysis.exit_fingerprint) if analysis.exit_fingerprint else None}, 'confidence': analysis.path_confidence, 'reasoning': reasoning}
+
+    observed = None
+    try:
+        if flow and flow.src_ip and flow.dst_ip:
+            ip_candidates = [flow.src_ip, flow.dst_ip]
+            relay_rows = await db.execute(select(Relay).where(Relay.ip_address.in_(ip_candidates)).order_by(Relay.is_guard.desc(), Relay.is_exit.desc(), Relay.is_valid.desc()).limit(2))
+            relay_hits = list(relay_rows.scalars().all())
+            relay_ip = relay_hits[0].ip_address if len(relay_hits) == 1 else None
+            observed_relay = relay_to_dict(relay_hits[0]) if len(relay_hits) == 1 else None
+
+            client_ip = flow.dst_ip if relay_ip and flow.src_ip == relay_ip else flow.src_ip if relay_ip else None
+            client_ip_is_private = None
+            client_ip_confidence = 0.0
+            client_ip_note = None
+            if client_ip:
+                try:
+                    import ipaddress
+                    client_ip_is_private = ipaddress.ip_address(client_ip).is_private
+                except Exception:
+                    client_ip_is_private = None
+                client_ip_confidence = 0.9 if relay_ip else 0.2
+                if client_ip_is_private is True:
+                    client_ip_note = 'Private IP observed in capture; public NAT IP cannot be inferred from internal-only PCAP.'
+            observed = {
+                'src_ip': flow.src_ip,
+                'dst_ip': flow.dst_ip,
+                'client_ip': client_ip,
+                'client_ip_is_private': client_ip_is_private,
+                'client_ip_confidence': client_ip_confidence,
+                'client_ip_note': client_ip_note,
+                'first_hop_ip': relay_ip,
+                'first_hop_relay': observed_relay
+            }
+            observed['src_ip_info'] = _ip_intel(flow.src_ip)
+            observed['dst_ip_info'] = _ip_intel(flow.dst_ip)
+            observed['client_ip_info'] = _ip_intel(client_ip)
+            observed['first_hop_ip_info'] = _ip_intel(relay_ip)
+    except Exception:
+        observed = None
+
+    middle_candidates = []
+    for p in alt_paths:
+        if not isinstance(p, dict):
+            continue
+        mid = p.get('middle')
+        if not mid:
+            continue
+        middle_candidates.append({
+            'middle': relays.get(mid),
+            'confidence': float(p.get('confidence') or 0.0),
+            'middle_confidence': float(p.get('middle_confidence') or 0.0)
+        })
+    middle_candidates = [c for c in middle_candidates if c.get('middle')]
+    middle_candidates.sort(key=lambda c: c.get('confidence', 0.0), reverse=True)
+    likely_middles = [c for c in middle_candidates if c.get('confidence', 0.0) >= 0.5]
+    unlikely_middles = [c for c in middle_candidates if c.get('confidence', 0.0) < 0.5]
+
+    path_candidates = []
+    for p in alt_paths:
+        if not isinstance(p, dict):
+            continue
+        g = p.get('guard')
+        mids = p.get('middles')
+        if not mids:
+            m = p.get('middle')
+            mids = [m] if m else []
+        x = p.get('exit')
+        if not (g and x and mids):
+            continue
+        guard_node = relays.get(g)
+        middle_nodes = [relays.get(mid) for mid in mids if relays.get(mid)]
+        exit_node = relays.get(x)
+        if not (guard_node and exit_node and middle_nodes):
+            continue
+        hop_count = len(middle_nodes)
+        path_candidates.append({
+            'guard': guard_node,
+            'middles': middle_nodes,
+            'exit': exit_node,
+            'confidence': float(p.get('confidence') or 0.0),
+            'middle_confidence': float(p.get('middle_confidence') or 0.0),
+            'hop_count': hop_count
+        })
+    path_candidates.sort(key=lambda c: (c.get('confidence', 0.0), c.get('hop_count', 0)), reverse=True)
+    likely_candidates = [c for c in path_candidates if c.get('confidence', 0.0) >= 0.5]
+    unlikely_candidates = [c for c in path_candidates if c.get('confidence', 0.0) < 0.5]
+
+    likely_multi = [c for c in likely_candidates if (c.get('hop_count') or 0) >= 2]
+    likely_single = [c for c in likely_candidates if (c.get('hop_count') or 0) < 2]
+    likely_paths = (likely_multi + likely_single)[:15]
+
+    unlikely_multi = [c for c in unlikely_candidates if (c.get('hop_count') or 0) >= 2]
+    unlikely_single = [c for c in unlikely_candidates if (c.get('hop_count') or 0) < 2]
+    unlikely_paths = (unlikely_multi + unlikely_single)[:50]
+
+    payload = {
+        'flow_id': flow_id,
+        'path': {
+            'guard': relays.get(analysis.guard_fingerprint) if analysis.guard_fingerprint else None,
+            'middle': relays.get(analysis.middle_fingerprint) if analysis.middle_fingerprint else None,
+            'exit': relays.get(analysis.exit_fingerprint) if analysis.exit_fingerprint else None
+        },
+        'confidence': analysis.path_confidence,
+        'observed': observed,
+        'reasoning': reasoning,
+        'paths': {
+            'likely': likely_paths,
+            'unlikely': unlikely_paths
+        },
+        'middle_candidates': {
+            'likely': likely_middles,
+            'unlikely': unlikely_middles
+        }
+    }
     import json, hashlib
     raw = json.dumps(payload).encode('utf-8')
     etag = hashlib.md5(raw).hexdigest()
-    inm = None
-    try:
-        inm = request.headers.get('if-none-match') if request else None
-    except Exception:
-        pass
+    inm = request.headers.get('if-none-match') if request else None
     if inm and inm == etag:
         return Response(status_code=304)
     resp = JSONResponse(content=payload)
