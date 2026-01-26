@@ -6,7 +6,7 @@ redis==5.0.1
 pydantic>=2.12.0
 pydantic-settings>=2.6.0
 pydantic[email]>=2.12.0
-scapy==2.6.1
+scapy==2.7.0rc1
 psutil>=5.9.0
 numpy>=1.26.5
 pandas>=2.3.0
@@ -14,7 +14,7 @@ fastdtw==0.3.4
 dtaidistance==2.3.13
 aiohttp>=3.10.0
 reportlab==4.0.7
-python-multipart==0.0.18
+python-multipart==0.0.22
 geoip2==4.7.0
 python-jose[cryptography]==3.5.0
 passlib[bcrypt]==1.7.4
